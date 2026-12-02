@@ -327,21 +327,24 @@ def _claim(args: argparse.Namespace, core: Context, pack: Pack) -> int:
     return 0
 
 
-def _healthz(args: argparse.Namespace, core: Context, pack: Pack) -> int:
+def _healthz(core: Context) -> int:
     """The readiness check for the non-HTTP pods (the engine, the claim workers): the
-    config parsed, the pack loaded and the record store answers a SELECT 1.
-    Deliberately no bootstrap side effects — a raw engine, not core.database's
-    cached_property, which applies the upgrade channel as a write — so a probe never
-    mutates the store."""
-    import sqlalchemy as sa
-    from traust_core.v1.repositories.sql import create_database_engine
+    config parsed, the pack loaded, and the record store standing current —
+    ``Context.pending_db_upgrades()`` is the read-only channel check ("touches no
+    schema, not even the stamp table"), so a store behind the contract channel
+    reports unhealthy here instead of the engine refusing at startup after the
+    rollout. Reachability alone was not the bar: a probe answering ok on a store
+    the engine would refuse is the failure mode blue-green exists to catch.
 
-    engine = create_database_engine(core.config.record_store_url())
-    try:
-        with engine.connect() as conn:
-            conn.execute(sa.text("SELECT 1"))
-    finally:
-        engine.dispose()
+    An empty store reports unhealthy (the channel has nothing to plan against;
+    a local store is bootstrapped by an open, a configured one by its deployment).
+    Off-channel pre-channel stores report nothing pending — the first apply
+    brings them on, so they read as healthy."""
+    pending = core.pending_db_upgrades()
+    if pending:
+        names = ", ".join(u.name for u in pending)
+        print(f"unhealthy: {len(pending)} pending db upgrade(s): {names}", file=sys.stderr)
+        return 2
     print("ok", flush=True)
     return 0
 
@@ -521,7 +524,7 @@ def _run_with_stack(args: argparse.Namespace, core: Context) -> int:
                     core.register_model_catalog(args.models)
                 pack = Pack.load(args.pack, *args.pin, *([args.feeds] if args.feeds else []))
                 if args.op == "healthz":
-                    return _healthz(args, core, pack)
+                    return _healthz(core)
                 # `--asset` fails closed: a name the pack doesn't carry is a startup
                 # error naming it, never a silently empty tick.
                 named: tuple[AssetName, ...] = ()
