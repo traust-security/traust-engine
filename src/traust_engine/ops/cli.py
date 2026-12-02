@@ -1,4 +1,4 @@
-"""``traust-engine run|shadow|record|diff|claim``: the continuous-ops loop on a pack, the shadow run
+"""``traust-engine run|shadow|record|diff|claim|healthz``: the loop on a pack, the shadow run
 beside cron (runs recorded as orders, the engine's would-be orders, the daily comparison), and a
 claim-once runner for the pack's command assets."""
 
@@ -327,6 +327,28 @@ def _claim(args: argparse.Namespace, core: Context, pack: Pack) -> int:
     return 0
 
 
+def _healthz(core: Context) -> int:
+    """The readiness check for the non-HTTP pods (the engine, the claim workers): the
+    config parsed, the pack loaded, and the record store standing current —
+    ``Context.pending_db_upgrades()`` is the read-only channel check ("touches no
+    schema, not even the stamp table"), so a store behind the contract channel
+    reports unhealthy here instead of the engine refusing at startup after the
+    rollout. Reachability alone was not the bar: a probe answering ok on a store
+    the engine would refuse is the failure mode blue-green exists to catch.
+
+    An empty store reports unhealthy (the channel has nothing to plan against;
+    a local store is bootstrapped by an open, a configured one by its deployment).
+    Off-channel pre-channel stores report nothing pending — the first apply
+    brings them on, so they read as healthy."""
+    pending = core.pending_db_upgrades()
+    if pending:
+        names = ", ".join(u.name for u in pending)
+        print(f"unhealthy: {len(pending)} pending db upgrade(s): {names}", file=sys.stderr)
+        return 2
+    print("ok", flush=True)
+    return 0
+
+
 def _parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument(
@@ -419,6 +441,11 @@ def _parser() -> argparse.ArgumentParser:
         help="claim only this asset's orders (repeatable), still subject to --label"
         " (default: every asset this runner makes)",
     )
+    sub.add_parser(
+        "healthz",
+        parents=[common],
+        help="check the config, the pack and the record store answer; exit 0 when they do",
+    )
     return ap
 
 
@@ -496,6 +523,8 @@ def _run_with_stack(args: argparse.Namespace, core: Context) -> int:
                 if args.models:
                     core.register_model_catalog(args.models)
                 pack = Pack.load(args.pack, *args.pin, *([args.feeds] if args.feeds else []))
+                if args.op == "healthz":
+                    return _healthz(core)
                 # `--asset` fails closed: a name the pack doesn't carry is a startup
                 # error naming it, never a silently empty tick.
                 named: tuple[AssetName, ...] = ()
