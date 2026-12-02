@@ -1,4 +1,4 @@
-"""``traust-engine run|shadow|record|diff|claim``: the continuous-ops loop on a pack, the shadow run
+"""``traust-engine run|shadow|record|diff|claim|healthz``: the loop on a pack, the shadow run
 beside cron (runs recorded as orders, the engine's would-be orders, the daily comparison), and a
 claim-once runner for the pack's command assets."""
 
@@ -327,6 +327,25 @@ def _claim(args: argparse.Namespace, core: Context, pack: Pack) -> int:
     return 0
 
 
+def _healthz(args: argparse.Namespace, core: Context, pack: Pack) -> int:
+    """The readiness check for the non-HTTP pods (the engine, the claim workers): the
+    config parsed, the pack loaded and the record store answers a SELECT 1.
+    Deliberately no bootstrap side effects — a raw engine, not core.database's
+    cached_property, which applies the upgrade channel as a write — so a probe never
+    mutates the store."""
+    import sqlalchemy as sa
+    from traust_core.v1.repositories.sql import create_database_engine
+
+    engine = create_database_engine(core.config.record_store_url())
+    try:
+        with engine.connect() as conn:
+            conn.execute(sa.text("SELECT 1"))
+    finally:
+        engine.dispose()
+    print("ok", flush=True)
+    return 0
+
+
 def _parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument(
@@ -419,6 +438,11 @@ def _parser() -> argparse.ArgumentParser:
         help="claim only this asset's orders (repeatable), still subject to --label"
         " (default: every asset this runner makes)",
     )
+    sub.add_parser(
+        "healthz",
+        parents=[common],
+        help="check the config, the pack and the record store answer; exit 0 when they do",
+    )
     return ap
 
 
@@ -496,6 +520,8 @@ def _run_with_stack(args: argparse.Namespace, core: Context) -> int:
                 if args.models:
                     core.register_model_catalog(args.models)
                 pack = Pack.load(args.pack, *args.pin, *([args.feeds] if args.feeds else []))
+                if args.op == "healthz":
+                    return _healthz(args, core, pack)
                 # `--asset` fails closed: a name the pack doesn't carry is a startup
                 # error naming it, never a silently empty tick.
                 named: tuple[AssetName, ...] = ()
