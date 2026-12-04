@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.14'",
@@ -966,7 +966,7 @@ dependencies = [
 [[package]]
 name = "traust-core"
 version = "0.1.0"
-source = { git = "https://github.com/traust-security/traust-core.git?rev=0e5dab3030123f2cac293390c9c2536703c881e8#0e5dab3030123f2cac293390c9c2536703c881e8" }
+source = { git = "https://github.com/traust-security/traust-core.git?rev=29cc5fc65cdb70730f8610a4d43dae15348e0013#29cc5fc65cdb70730f8610a4d43dae15348e0013" }
 dependencies = [
     { name = "cvss" },
     { name = "jsonschema", extra = ["format-nongpl"] },
@@ -1014,7 +1014,7 @@ dev = [
 requires-dist = [
     { name = "pydantic" },
     { name = "pyyaml" },
-    { name = "traust-core", extras = ["postgres"], git = "https://github.com/traust-security/traust-core.git?rev=0e5dab3030123f2cac293390c9c2536703c881e8" },
+    { name = "traust-core", extras = ["postgres"], git = "https://github.com/traust-security/traust-core.git?rev=29cc5fc65cdb70730f8610a4d43dae15348e0013" },
 ]
 
 [package.metadata.requires-dev]
