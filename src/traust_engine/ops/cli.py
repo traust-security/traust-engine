@@ -1,4 +1,4 @@
-"""``traust-engine run|shadow|record|diff|claim``: the continuous-ops loop on a pack, the shadow run
+"""``traust-engine run|shadow|record|diff|claim|healthz``: the loop on a pack, the shadow run
 beside cron (runs recorded as orders, the engine's would-be orders, the daily comparison), and a
 claim-once runner for the pack's command assets."""
 
@@ -28,13 +28,18 @@ from uuid import uuid4
 from traust_core.v1.context import Context, correlation_scope
 from traust_core.v1.errors import ConfigError, NotFoundError, PreflightError, TraustError
 from traust_core.v1.models.identity import Principal
-from traust_core.v1.models.operations import OrderRequest, OrderState, WorkerId
+from traust_core.v1.models.operations import (
+    AssetName,
+    OrderRequest,
+    OrderState,
+    WorkerId,
+)
 from traust_core.v1.models.vocabulary import ActorKind
 
 from traust_engine.ops.controller import is_remediation_run
 from traust_engine.ops.events import lifecycle
 from traust_engine.ops.loop import EngineLoop
-from traust_engine.ops.pack import Pack
+from traust_engine.ops.pack import AGENT_LABEL, Pack
 from traust_engine.ops.runner import Runner, runnable
 from traust_engine.ops.shadow import (
     Diff,
@@ -58,6 +63,13 @@ _EXIT = {
     OrderState.DEGRADED: 4,
     OrderState.REFUSED: 5,
 }
+# A single-shot claim whose lease was lost: retryable, unlike 2 (startup, preflight, operation
+# or usage errors), so a supervisor can tell the two apart from the exit status alone.
+LEASE_LOST_EXIT = 3
+
+
+def _terminated(signum: int, frame: Any) -> None:
+    raise SystemExit(128 + signum)
 
 
 def _duration(value: str) -> timedelta:
@@ -81,7 +93,9 @@ def _router(spec: str) -> Any:
 
 
 @contextmanager
-def _loop(core: Context, pack: Pack, router: str | None) -> Iterator[EngineLoop]:
+def _loop(
+    core: Context, pack: Pack, router: str | None, assets: Collection[AssetName] | None = None
+) -> Iterator[EngineLoop]:
     with core.repository_observation() as observation:
         services = core.services()
         yield EngineLoop(
@@ -93,6 +107,7 @@ def _loop(core: Context, pack: Pack, router: str | None) -> Iterator[EngineLoop]
             # the trigger's state reads are core's scheduling service, direct: the engine
             # holds core's context, so no adapter sits between the loop and the domain
             services.remediation_scheduling,
+            assets=assets,
         )
 
 
@@ -246,13 +261,25 @@ def _diff(args: argparse.Namespace, core: Context, pack: Pack) -> int:
 def _claim(args: argparse.Namespace, core: Context, pack: Pack) -> int:
     worker = WorkerId(args.worker or f"{socket.gethostname()}:{os.getpid()}")
     runner = Runner(
-        core.services(), pack, worker, args.lease, core.config.forge_hosts, labels=args.label
+        core.services(),
+        pack,
+        worker,
+        args.lease,
+        core.config.forge_hosts,
+        labels=args.label,
+        assets=args.asset or None,
     )
     if not args.loop:
+        # A single-shot claim stops on TERM: the exit unwinds through the runner, which stops
+        # the command it is running (that command's own session never sees this signal).
+        signal.signal(signal.SIGTERM, _terminated)
         order = runner.claim_once()
         if order is None:
             print(json.dumps({"claimed": None}))
             return 0
+        if order.state not in _EXIT:
+            print(json.dumps({"claimed": str(order.id), "lease_lost": True}))
+            return LEASE_LOST_EXIT
         print(order.model_dump_json())
         return _EXIT[order.state]
     # The pool's shape: keep claiming while work flows, back off when the queue is
@@ -293,7 +320,32 @@ def _claim(args: argparse.Namespace, core: Context, pack: Pack) -> int:
             stop.wait(args.idle.total_seconds())
             continue
         idled = False
+        if order.state not in _EXIT:
+            print(json.dumps({"claimed": str(order.id), "lease_lost": True}), flush=True)
+            continue
         print(order.model_dump_json(), flush=True)
+    return 0
+
+
+def _healthz(core: Context) -> int:
+    """The readiness check for the non-HTTP pods (the engine, the claim workers): the
+    config parsed, the pack loaded, and the record store standing current —
+    ``Context.pending_db_upgrades()`` is the read-only channel check ("touches no
+    schema, not even the stamp table"), so a store behind the contract channel
+    reports unhealthy here instead of the engine refusing at startup after the
+    rollout. Reachability alone was not the bar: a probe answering ok on a store
+    the engine would refuse is the failure mode blue-green exists to catch.
+
+    An empty store reports unhealthy (the channel has nothing to plan against;
+    a local store is bootstrapped by an open, a configured one by its deployment).
+    Off-channel pre-channel stores report nothing pending — the first apply
+    brings them on, so they read as healthy."""
+    pending = core.pending_db_upgrades()
+    if pending:
+        names = ", ".join(u.name for u in pending)
+        print(f"unhealthy: {len(pending)} pending db upgrade(s): {names}", file=sys.stderr)
+        return 2
+    print("ok", flush=True)
     return 0
 
 
@@ -324,7 +376,17 @@ def _parser() -> argparse.ArgumentParser:
 
     ap = argparse.ArgumentParser(prog="traust-engine", description=__doc__)
     sub = ap.add_subparsers(dest="op", required=True)
-    sub.add_parser("run", parents=[common, passes], help="reap, tick and admit, pass after pass")
+    run = sub.add_parser(
+        "run", parents=[common, passes], help="reap, tick and admit, pass after pass"
+    )
+    run.add_argument(
+        "--asset",
+        action="append",
+        default=[],
+        metavar="ASSET",
+        help="plan and admit only this asset (repeatable): the pack's other assets"
+        " are left untouched for another engine (default: every asset)",
+    )
     sub.add_parser(
         "shadow", parents=[common, passes], help="print what each pass would plan, planning nothing"
     )
@@ -370,6 +432,19 @@ def _parser() -> argparse.ArgumentParser:
             " skill sessions are left for runner pools whose images carry the agent"
             " harness; pass --label llm on a host that has one)"
         ),
+    )
+    claim.add_argument(
+        "--asset",
+        action="append",
+        default=[],
+        metavar="ASSET",
+        help="claim only this asset's orders (repeatable), still subject to --label"
+        " (default: every asset this runner makes)",
+    )
+    sub.add_parser(
+        "healthz",
+        parents=[common],
+        help="check the config, the pack and the record store answer; exit 0 when they do",
     )
     return ap
 
@@ -448,20 +523,73 @@ def _run_with_stack(args: argparse.Namespace, core: Context) -> int:
                 if args.models:
                     core.register_model_catalog(args.models)
                 pack = Pack.load(args.pack, *args.pin, *([args.feeds] if args.feeds else []))
+                if args.op == "healthz":
+                    return _healthz(core)
+                # `--asset` fails closed: a name the pack doesn't carry is a startup
+                # error naming it, never a silently empty tick.
+                named: tuple[AssetName, ...] = ()
+                if args.op in ("run", "claim"):
+                    unknown = sorted(name for name in args.asset if name not in pack.assets)
+                    if unknown:
+                        raise ConfigError(
+                            f"pack {pack.pack} has no asset {', '.join(unknown)}"
+                            " -- check --asset against the pack"
+                        )
+                    disabled = sorted(n for n in args.asset if not pack.assets[n].enabled)
+                    if disabled:
+                        raise ConfigError(
+                            f"pack {pack.pack} disables {', '.join(disabled)}"
+                            " -- a disabled asset never runs; drop it from --asset"
+                        )
+                    commandless = sorted(n for n in args.asset if not pack.assets[n].run)
+                    if args.op == "claim" and commandless:
+                        raise ConfigError(
+                            f"pack {pack.pack} gives {', '.join(commandless)} no command"
+                            " -- a claim worker can't run it; drop it from --asset"
+                        )
+                    if args.op == "claim":
+                        # a named llm asset without --label llm leaves runnable() empty: the
+                        # worker would idle, so fail closed naming the asset and the label
+                        unlabeled = sorted(
+                            name
+                            for name in args.asset
+                            if AGENT_LABEL in pack.assets[name].runner.labels
+                            and AGENT_LABEL not in args.label
+                        )
+                        if unlabeled:
+                            raise ConfigError(
+                                f"pack {pack.pack} labels {', '.join(unlabeled)} {AGENT_LABEL}"
+                                f" -- a claim worker needs --label {AGENT_LABEL} to run it;"
+                                " pass the label or drop it from --asset"
+                            )
+                    named = tuple(args.asset)
                 if args.op in ("run", "shadow", "claim"):
                     core.register_toolchain()
                 if args.op in ("run", "shadow"):
-                    if pack.route_on is not None and not args.router:
+                    # the router turns the route_on source's feed changes into orders for
+                    # lane assets, so a pass given only lane-less assets needs none: the
+                    # source itself runs by cadence, its materializations another engine's
+                    # routing input, not this one's
+                    if (
+                        pack.route_on is not None
+                        and not args.router
+                        and (not named or any(pack.assets[n].trigger.lanes for n in named))
+                    ):
                         raise ConfigError(
                             f"pack {pack.pack} sets route_on {pack.route_on}, but no --router was "
                             "given -- pass --router module:Class, or drop route_on from the pack"
                         )
-                    core.preflight(pack.requirements())
-                    engine = stack.enter_context(_loop(core, pack, args.router))
+                    core.preflight(
+                        pack.requirements()
+                        if not named
+                        else (pack.assets[name].requires for name in named)
+                    )
+                    engine = stack.enter_context(_loop(core, pack, args.router, named or None))
                 else:
                     if args.op == "claim":
                         core.preflight(
-                            pack.assets[name].requires for name in runnable(pack, args.label)
+                            pack.assets[name].requires
+                            for name in runnable(pack, args.label, named or None)
                         )
                     engine = None
             except Exception as error:
