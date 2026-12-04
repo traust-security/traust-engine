@@ -20,9 +20,11 @@ to `~/.traust`); inline `locations:` are resolved relative to `core.yaml` by tra
 The engine imports only traust-core's public API: `traust_core.v1.context`, `models` and
 `errors` (the consumer ratchet in CI holds it there).
 
-Command templates can use `{worker}` alongside `{run_id}`, `{repo_url}`, `{role}` and
-`{rule}`. `{worker}` is the claiming runner's ID, so artifact-only session commands can
-record their audit evidence under the same lease; claim, heartbeat and completion are unchanged.
+Command templates can use `{run_id}`, `{lease_generation}`, `{worker}`, `{repo_url}`,
+`{role}` and `{rule}`. Commands that record against an order take both its stable ID and
+the generation returned by the original database claim. Core rejects writes, heartbeats,
+and completions from an earlier generation, even if the same worker reclaimed the order.
+Do not look up a new generation when submitting the result of old work.
 
 `claim` leases only the assets the host can run. An asset whose `runner` labels carry
 `llm` is a skill session — a runner pool's unit of work, whose image carries the agent
@@ -31,6 +33,16 @@ their pool (the deployed claim workers' shape). A host that does carry the harne
 local rig, an operator workstation with the agent CLI logged in) passes `--label llm` to
 include them. Unlabeled assets stay claimable: the label vocabulary is a proposal, and a
 pack yet to carry it names no executor the claim refuses to be.
+
+`run` and `claim` take a repeatable `--asset NAME` to narrow an engine (or a claim worker)
+to the named assets: the tick plans only those, admission leaves every other planned
+order untouched for the engine that was given them, and the claim leases only their
+orders — the shape of a deployment that splits its worker pools by asset, and of the
+SDK's e2e, which runs the shipped pack for the few assets it needs. A name the pack
+doesn't carry is a startup error naming it; the flag composes with `--label` (a named
+`llm` asset still needs `--label llm` to be claimed). Quota buckets are per engine —
+each keeps its own in-memory bucket for a shared key — so assets that share a quota
+key belong in the same engine.
 
 ## Migrating from the processing-library API on main
 
