@@ -461,12 +461,14 @@ class Controller(Generic[S]):
                         )
                         if state is not None:
                             self._dispatch(state, requests, planned, busy, demanded, wake)
-                    elif assessment.kind == AssessmentKind.VERIFICATION:
+                    elif (
+                        assessment.kind == AssessmentKind.VERIFICATION
                         # A recorded verification's verdicts fold into the efforts'
                         # effective statuses at read; the verdicts are what name the
                         # repository to re-check.
-                        if (repository_id := self._repository_of(assessment)) is not None:
-                            recheck[repository_id] = None
+                        and (repository_id := self._repository_of(assessment)) is not None
+                    ):
+                        recheck[repository_id] = None
                 elif (
                     (order := event.order) is not None
                     and order.asset in (REMEDIATE_FINDING, VERIFY_ASSET)
