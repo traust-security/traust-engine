@@ -9,13 +9,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# Every temp-dir prefix the suite creates.
+# The suite's only temp-dir prefix: conftest's config home, made at import.
 SUITE_PREFIXES = ("traust-test-cfg-",)
 
 
 def test_a_session_removes_its_temp_dirs(tmp_path: Path) -> None:
-    """A child session gets its own TMPDIR, so other suites running at the same time can't
-    show up as leftovers; anything with a suite prefix still there afterwards leaked."""
+    """The conftest's config home is gone when a session ends. The child session collects the
+    whole suite (importing conftest and running its teardown) without depending on any one
+    test, in its own TMPDIR so other suites running at the same time can't show up."""
     private = tmp_path / "tmpdir"
     private.mkdir()
     env = {
@@ -32,7 +33,8 @@ def test_a_session_removes_its_temp_dirs(tmp_path: Path) -> None:
             "-q",
             "-p",
             "no:cacheprovider",
-            "tests/test_config_resolution.py::test_engine_ships_no_config",
+            "--collect-only",
+            "tests",
         ],
         cwd=ROOT,
         env=env,
@@ -41,5 +43,6 @@ def test_a_session_removes_its_temp_dirs(tmp_path: Path) -> None:
         timeout=300,
     )
     assert child.returncode == 0, child.stdout + child.stderr
+    assert "tests collected" in child.stdout, child.stdout
     leftovers = sorted(p.name for p in private.iterdir() if p.name.startswith(SUITE_PREFIXES))
     assert leftovers == []
