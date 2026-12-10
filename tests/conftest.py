@@ -53,3 +53,8 @@ _FIXTURES = Path(__file__).resolve().parent / "fixtures"
 _TEST_HOME = Path(tempfile.mkdtemp(prefix="traust-test-cfg-"))
 shutil.copytree(_FIXTURES / "config", _TEST_HOME, dirs_exist_ok=True)
 os.environ["TRAUST_CONFIG_HOME"] = str(_TEST_HOME)
+
+
+def pytest_unconfigure() -> None:
+    """Remove the private config home once the session (or this xdist worker) is done."""
+    shutil.rmtree(_TEST_HOME, ignore_errors=True)
