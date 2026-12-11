@@ -65,7 +65,7 @@ RUN case "$TARGETARCH" in \
 # Minimal hardened Python runtime. Runs as a non-root user (UID 65532) by
 # default and ships no package manager, so nothing is installed here.
 # Python minor must match the builder stage above (see note there).
-FROM registry.access.redhat.com/hi/python:3.12.16@sha256:31b8547f921f70c7546d2261911203bd1e3f1c5c5a61162fe0e3c77a3884acf3
+FROM registry.access.redhat.com/hi/python:3.12.16@sha256:9b2707b977161038da11c4a053ceeae48e2d4ca2831c5b4cda3a7de90f359a90
 
 # OCI labels. SOURCE_REVISION and VERSION are supplied by the build.
 ARG SOURCE_REVISION=unknown
