@@ -158,6 +158,15 @@ def _passes(args: argparse.Namespace, core: Context, engine: EngineLoop[Any], sh
                         f"withheld:{withheld},"
                         f"deferred:{deferred},requeued:{report.requeued}"
                     )
+                    if report.admission.deferred_by:
+                        # The per-lane binding constraint: {asset}={pacing}p/{quota}q. The
+                        # fleet-wide deferred count names nothing; the by-asset split names
+                        # the asset and the kind of gate (its per-tick slice vs a shared
+                        # fetch bucket) a lane is starving on.
+                        status += ",deferred_by:" + "|".join(
+                            f"{name}:{counts.get('pacing', 0)}p/{counts.get('quota', 0)}q"
+                            for name, counts in sorted(report.admission.deferred_by.items())
+                        )
                 for label, names in (
                     ("stale", tick.stale),
                     ("overdue", tick.overdue),

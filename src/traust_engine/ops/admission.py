@@ -31,6 +31,11 @@ class AdmissionReport(Model):
     awaiting_approval: int = 0
     withheld: int = 0
     deferred: int = 0
+    # Why the deferrals happened, per asset: {"asset": {"pacing": n, "quota": m}}. The
+    # tick's own status line only carries the fleet-wide count; this breakdown is what
+    # names the binding constraint per lane (pacing is the per-tick slice, quota the
+    # shared fetch bucket). Empty when nothing deferred.
+    deferred_by: dict[str, dict[str, int]] = {}
 
 
 @dataclass
@@ -79,6 +84,7 @@ class Admission:
         committed: dict[LaneName, Decimal] = {}
         paced: Counter[AssetName] = Counter()
         report = Counter[str]()
+        deferrals: Counter[tuple[str, str]] = Counter()
         for order in sorted(planned, key=lambda o: (o.priority, o.created_at)):
             asset = AssetName(order.asset)
             spec = self._pack.assets.get(asset)
@@ -98,10 +104,13 @@ class Admission:
                 self._ops.withhold(order.id, OrderReason.BUDGET_OVER, verdict)
                 report["withheld"] += 1
                 continue
-            if (pacing and paced[asset] >= pacing.per_tick) or (
-                quota and not self._token(quota, order, hosts, now)
-            ):
+            if pacing and paced[asset] >= pacing.per_tick:
                 report["deferred"] += 1
+                deferrals[(asset, "pacing")] += 1
+                continue
+            if quota and not self._token(quota, order, hosts, now):
+                report["deferred"] += 1
+                deferrals[(asset, "quota")] += 1
                 continue
             if spec.admission.approval:
                 self._ops.request_approval(order.id)
@@ -112,7 +121,10 @@ class Admission:
             paced[asset] += 1
             if verdict is not None and verdict.estimate_usd is not None:
                 committed[verdict.lane] = verdict.estimate_usd
-        return AdmissionReport(**report)
+        deferred_by: dict[str, dict[str, int]] = {}
+        for (asset_name, reason), count in deferrals.items():
+            deferred_by.setdefault(str(asset_name), {})[reason] = count
+        return AdmissionReport(**report, deferred_by=deferred_by)
 
     def _verdict(
         self,
