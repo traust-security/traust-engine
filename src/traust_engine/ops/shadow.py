@@ -28,7 +28,7 @@ from traust_core.v1.models.operations import (
 
 from traust_engine.ops.completion import complete
 from traust_engine.ops.events import execution_scope, lifecycle
-from traust_engine.ops.runner import CRASHED, crash_detail, outcome
+from traust_engine.ops.runner import CRASHED, classify, crash_detail
 
 log = logging.getLogger(__name__)
 
@@ -128,7 +128,7 @@ def record(
                 error_type=type(error).__name__,
             )
             raise
-        result = outcome(done)
+        result, fell_back = classify(done)
         try:
             completed = complete(
                 services.ops,
@@ -138,7 +138,7 @@ def record(
                 result,
                 started,
                 returncode=done.returncode,
-                detail=crash_detail(done, argv),
+                detail=crash_detail(done, argv, fell_back=fell_back),
             )
         except ConflictError as conflict:
             _lease_lost(started, conflict, returncode=done.returncode)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from time import perf_counter
@@ -47,7 +48,7 @@ def lifecycle(
     selected_level = level or (
         logging.INFO if outcome in {"completed", "ready"} else logging.WARNING
     )
-    one_line = " ".join(detail.split()) if detail else None
+    one_line = _one_line(detail) if detail else None
     logger.log(
         selected_level,
         "engine operation=%s outcome=%s reason=%s status=%s "
@@ -72,3 +73,13 @@ def lifecycle(
             "detail": one_line,
         },
     )
+
+
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def _one_line(detail: str) -> str:
+    """One log-safe line: ANSI escapes and every non-printing control removed."""
+    without_ansi = _ANSI.sub(" ", detail)
+    printable = "".join(c if c.isprintable() else " " for c in without_ansi)
+    return " ".join(printable.split())

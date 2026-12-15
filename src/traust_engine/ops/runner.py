@@ -45,7 +45,7 @@ BAD_REQUEST = OrderReason.BAD_REQUEST
 CRASHED = OrderReason.RUNNER_CRASHED
 # PENDING(D7): claim-once, started by an operator or a scheduler, never a daemon (plan 01 row 3).
 
-# How much of a crashed command's stderr travels with its completion event: the last 4 KB —
+# How many bytes of a crashed command's stderr travel with its completion event: the last 4 KB —
 # room for the traceback's own words, small enough for one bounded log line, and captured in
 # memory at exit so log rotation can never take it away before it is read.
 STDERR_TAIL = 4096
@@ -76,11 +76,17 @@ _ENTROPY = re.compile(r"[A-Za-z0-9+/=_\-]{40,}")
 # A command-line argument whose name names a credential: its value (inline `--token=x`,
 # or the next token) never reaches the log, whatever the command prints.
 _SENSITIVE_FLAG = re.compile(
-    r"^--?[a-z0-9][a-z0-9_.-]*(token|password|passwd|pwd|secret|api[-_]?key|access[-_]?key"
+    r"^--?[a-z0-9_.-]*(token|password|passwd|pwd|secret|api[-_]?key|access[-_]?key"
     r"|credential|auth|private[-_]?key)[a-z0-9_.-]*(=(?P<inline>.*))?$",
     re.IGNORECASE,
 )
 _URL_USERINFO = re.compile(r"://([^:/@\s]+):([^@/\s]+)@")
+# An environment variable whose name names a credential: its value is masked the same way.
+_SENSITIVE_ENV = re.compile(
+    r"token|password|passwd|pwd|secret|api[-_]?key|access[-_]?key|client[-_]?secret"
+    r"|credential|private[-_]?key",
+    re.IGNORECASE,
+)
 
 
 def _argv_secrets(command: Sequence[str]) -> list[str]:
@@ -97,19 +103,30 @@ def _argv_secrets(command: Sequence[str]) -> list[str]:
         for url in _URL_USERINFO.finditer(token):
             secrets.append(url.group(2))
             secrets.append(f"{url.group(1)}:{url.group(2)}")
-    return [secret for secret in secrets if len(secret) >= 6]
+    return [secret for secret in secrets if len(secret) >= 4]
+
+
+def _env_secrets(env: Mapping[str, str] | None = None) -> list[str]:
+    env = os.environ if env is None else env
+    return [
+        value
+        for name, value in env.items()
+        if value and len(value) >= 6 and _SENSITIVE_ENV.search(name)
+    ]
 
 
 def _redact(text: str, secrets: Sequence[str] = ()) -> str:
+    # Known credential spans on the original text are masked before any shape rule runs,
+    # so a shape rule can never leave half of a known value behind.
     text = _PRIVATE_KEY.sub("[redacted]", text)
-    text = _TOKEN.sub("[redacted]", text)
-    text = _KV.sub(lambda m: m.group(1) + m.group(2) + "[redacted]", text)
     for secret in secrets:
         text = text.replace(secret, "[redacted]")
+    text = _TOKEN.sub("[redacted]", text)
+    text = _KV.sub(lambda m: m.group(1) + m.group(2) + "[redacted]", text)
     return _ENTROPY.sub("[redacted]", text)
 
 
-def _classify(done: subprocess.CompletedProcess[str]) -> tuple[JobResult, bool]:
+def classify(done: subprocess.CompletedProcess[str]) -> tuple[JobResult, bool]:
     """The result, and whether it fell back to the exit code (a crash) rather than the
     command's own answer."""
     lines = done.stdout.strip().splitlines()
@@ -124,21 +141,36 @@ def _classify(done: subprocess.CompletedProcess[str]) -> tuple[JobResult, bool]:
 def outcome(done: subprocess.CompletedProcess[str]) -> JobResult:
     """A command whose last line is a JobResult (a materializer's door) is recorded as it
     answered; any other by its exit code (0 succeeded, anything else failed)."""
-    return _classify(done)[0]
+    return classify(done)[0]
 
 
-def crash_detail(done: subprocess.CompletedProcess[str], command: Sequence[str] = ()) -> str | None:
-    """The crash's own words for the failure record: a bounded, redacted tail of the command's
-    stderr, only when the exit code classified the run as crashed. None when the command
-    answered with a JobResult (its own words stand) or wrote nothing. Redaction covers
-    credential shapes and every secret the invocation itself carried as an argument."""
-    result, fell_back = _classify(done)
-    if not fell_back or result.reason != CRASHED:
+def _detail_from(
+    done: subprocess.CompletedProcess[str], command: Sequence[str], fell_back: bool
+) -> str | None:
+    """The crash's own words for the failure record: the last STDERR_TAIL bytes of the command's
+    stderr, redacted before the bound is applied — never a fragment of a credential at the cut.
+    Redaction covers credential shapes, secret-shaped environment values, and every secret the
+    invocation itself carried as an argument."""
+    if not fell_back or done.returncode == 0:
         return None
-    tail = (done.stderr or "").strip()
-    if not tail:
+    clean = _redact(done.stderr or "", [*_argv_secrets(command), *_env_secrets()]).strip()
+    if not clean:
         return None
-    return _redact(tail[-STDERR_TAIL:], _argv_secrets(command))
+    return clean.encode("utf-8")[-STDERR_TAIL:].decode("utf-8", errors="ignore")
+
+
+def crash_detail(
+    done: subprocess.CompletedProcess[str],
+    command: Sequence[str] = (),
+    *,
+    fell_back: bool | None = None,
+) -> str | None:
+    """The crash's own words for the failure record, or None when the command answered with a
+    JobResult (its own words stand), exited 0, or wrote nothing. Pass `fell_back` when the
+    classification is already at hand to avoid reading stdout twice."""
+    if fell_back is None:
+        _, fell_back = classify(done)
+    return _detail_from(done, command, fell_back)
 
 
 def _by_exit(done: subprocess.CompletedProcess[str]) -> JobResult:
@@ -263,8 +295,8 @@ class Runner:
         try:
             done = self._run(command, lost)  # a lost lease stops the command
             returncode = done.returncode
-            result = outcome(done)
-            detail = crash_detail(done, command)
+            result, fell_back = classify(done)
+            detail = _detail_from(done, command, fell_back)
         except OSError as error:
             error_type = type(error).__name__
             result = JobResult.failed(CRASHED)

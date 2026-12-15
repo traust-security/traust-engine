@@ -1106,3 +1106,61 @@ def test_crash_detail_is_none_when_the_command_answered() -> None:
     assert runner_module.crash_detail(answered) is None
     silent = subprocess.CompletedProcess(["fixture-command"], 0, "done", "")
     assert runner_module.crash_detail(silent) is None
+
+
+def test_crash_detail_masks_environment_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TRAUST_TEST_API_TOKEN", "synthetic-env-credential-value-9f8e7d6c5b")
+    done = subprocess.CompletedProcess(
+        ["fixture-command"], 2, "", "auth failed for synthetic-env-credential-value-9f8e7d6c5b\n"
+    )
+    detail = runner_module.crash_detail(done, ["fixture-command"])
+    assert detail is not None
+    assert "synthetic-env-credential-value-9f8e7d6c5b" not in detail
+    assert "[redacted]" in detail
+
+
+@pytest.mark.parametrize("argv", [["--token", "abcd1234zz"], ["--token=abcd1234zz"]])
+def test_crash_detail_masks_exact_name_flags_inline_and_separated(argv: list[str]) -> None:
+    done = subprocess.CompletedProcess(
+        ["fixture-command", *argv], 2, "", "fatal: abcd1234zz rejected\n"
+    )
+    detail = runner_module.crash_detail(done, ["fixture-command", *argv])
+    assert detail is not None
+    assert "abcd1234zz" not in detail
+
+
+def test_crash_detail_masks_a_multiword_separated_flag_value() -> None:
+    argv = ["--password", "two word secret"]
+    done = subprocess.CompletedProcess(
+        ["fixture-command", *argv], 2, "", "auth failed: two word secret\n"
+    )
+    detail = runner_module.crash_detail(done, ["fixture-command", *argv])
+    assert detail is not None
+    assert "two word secret" not in detail
+
+
+def test_crash_detail_is_bounded_in_bytes_not_characters() -> None:
+    stderr = "é" * 5000 + "\nfatal: boom\n"
+    done = subprocess.CompletedProcess(["fixture-command"], 2, "", stderr)
+    detail = runner_module.crash_detail(done)
+    assert detail is not None
+    assert len(detail.encode("utf-8")) <= runner_module.STDERR_TAIL
+    assert "fatal: boom" in detail
+
+
+def test_crash_detail_never_leaves_a_credential_straddling_the_cut() -> None:
+    stderr = "A" * (runner_module.STDERR_TAIL - 5) + " ghp_" + "b" * 30 + "\n"
+    done = subprocess.CompletedProcess(["fixture-command"], 2, "", stderr)
+    detail = runner_module.crash_detail(done)
+    assert detail is not None
+    assert "ghp_" + "b" * 30 not in detail
+    assert "ghp_" not in detail
+
+
+def test_lifecycle_detail_is_one_printable_line() -> None:
+    from traust_engine.ops import events
+
+    line = events._one_line("\x1b[31mred\x1b[0m\a bell\rcarriage\nnewline\ttab")
+    assert "\x1b" not in line and "\a" not in line
+    assert "\r" not in line and "\n" not in line
+    assert line == "red bell carriage newline tab"
