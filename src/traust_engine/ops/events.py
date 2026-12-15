@@ -39,16 +39,19 @@ def lifecycle(
     returncode: int | None = None,
     error_type: str | None = None,
     count: int | None = None,
+    detail: str | None = None,
 ) -> None:
-    """Emit only bounded codes, counts and elapsed time."""
+    """Emit only bounded codes, counts and elapsed time — plus `detail`: one bounded,
+    pre-redacted line of a crashed command's own stderr, newlines collapsed."""
     duration_ms = (perf_counter() - started) * 1000
     selected_level = level or (
         logging.INFO if outcome in {"completed", "ready"} else logging.WARNING
     )
+    one_line = " ".join(detail.split()) if detail else None
     logger.log(
         selected_level,
         "engine operation=%s outcome=%s reason=%s status=%s "
-        "returncode=%s count=%s duration_ms=%.1f",
+        "returncode=%s count=%s duration_ms=%.1f%s",
         operation,
         outcome,
         reason or "-",
@@ -56,6 +59,7 @@ def lifecycle(
         returncode if returncode is not None else "-",
         count if count is not None else "-",
         duration_ms,
+        f" detail={one_line}" if one_line else "",
         extra={
             "operation": f"engine.{operation}",
             "outcome": outcome,
@@ -65,5 +69,6 @@ def lifecycle(
             "error_type": error_type,
             "count": count,
             "duration_ms": duration_ms,
+            "detail": one_line,
         },
     )

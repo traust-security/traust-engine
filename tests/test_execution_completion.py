@@ -127,3 +127,46 @@ def test_completion_rejection_propagates_without_a_success_event(
     assert event["request_id"] == "rejected-completion"
     assert event["order_id"] is not None and event["run_id"] == event["order_id"]
     assert SECRET not in (tmp_path / "execution.jsonl").read_text()
+
+
+def test_a_crash_completion_carries_the_bounded_stderr_tail(
+    context: Context, tmp_path: Path
+) -> None:
+    done = subprocess.CompletedProcess(
+        ["fixture-command"], 2, "", "noise\nTraceback (most recent call last): boom\n"
+    )
+    request = OrderRequest(asset="feeds_cache", priority=1)
+    services = context.services()
+    submitted = services.ops.submit(request, OPERATOR)
+    assert submitted.id is not None
+    services.ops.admit(submitted.id)
+    completed = Runner(
+        services, PACK, WORKER, timedelta(minutes=5), (), run=lambda *_: done
+    ).claim_once()
+    assert completed is not None
+    assert (completed.state, completed.reason) == (OrderState.FAILED, "runner-crashed")
+    [event] = _executions(tmp_path)
+    assert event["reason"] == "runner-crashed"
+    assert "Traceback (most recent call last): boom" in event["message"]
+    assert "\n" not in event["message"]
+
+
+def test_a_crash_completion_redacts_credentials_from_the_tail(
+    context: Context, tmp_path: Path
+) -> None:
+    leaked = f"ghp_{'s' * 24}"
+    done = subprocess.CompletedProcess(
+        ["fixture-command"], 2, "", f"connecting with token={leaked}\nfatal: gave up\n"
+    )
+    request = OrderRequest(asset="feeds_cache", priority=1)
+    services = context.services()
+    submitted = services.ops.submit(request, OPERATOR)
+    assert submitted.id is not None
+    services.ops.admit(submitted.id)
+    completed = Runner(
+        services, PACK, WORKER, timedelta(minutes=5), (), run=lambda *_: done
+    ).claim_once()
+    assert completed is not None
+    [event] = _executions(tmp_path)
+    assert leaked not in (tmp_path / "execution.jsonl").read_text()
+    assert "fatal: gave up" in event["message"]

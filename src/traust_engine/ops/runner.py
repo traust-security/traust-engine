@@ -45,15 +45,100 @@ BAD_REQUEST = OrderReason.BAD_REQUEST
 CRASHED = OrderReason.RUNNER_CRASHED
 # PENDING(D7): claim-once, started by an operator or a scheduler, never a daemon (plan 01 row 3).
 
+# How much of a crashed command's stderr travels with its completion event: the last 4 KB —
+# room for the traceback's own words, small enough for one bounded log line, and captured in
+# memory at exit so log rotation can never take it away before it is read.
+STDERR_TAIL = 4096
+# Credential shapes a crashing command's stderr can echo; each is replaced before the tail
+# reaches the log. The reason itself stays a registered classifier value — the words go here.
+_PRIVATE_KEY = re.compile(
+    r"-----BEGIN[A-Z ]*PRIVATE KEY-----.*?-----END[A-Z ]*PRIVATE KEY-----", re.DOTALL
+)
+_TOKEN = re.compile(
+    r"(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}"
+    r"|github_pat_[A-Za-z0-9_]{16,}"
+    r"|glpat-[A-Za-z0-9_\-]{10,}"
+    r"|sk-[A-Za-z0-9_\-]{10,}"
+    r"|xox[baprs]-[A-Za-z0-9\-]{10,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|bearer\s+[A-Za-z0-9._~+/=\-]{8,}",
+    re.IGNORECASE,
+)
+_KV = re.compile(
+    r"(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|authorization)"
+    r"(\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|\S+)",
+    re.IGNORECASE,
+)
+# A long unbroken high-entropy run (a hash, a key body) carries no diagnosis; drop it whole.
+_ENTROPY = re.compile(r"[A-Za-z0-9+/=_\-]{40,}")
+
+
+# A command-line argument whose name names a credential: its value (inline `--token=x`,
+# or the next token) never reaches the log, whatever the command prints.
+_SENSITIVE_FLAG = re.compile(
+    r"^--?[a-z0-9][a-z0-9_.-]*(token|password|passwd|pwd|secret|api[-_]?key|access[-_]?key"
+    r"|credential|auth|private[-_]?key)[a-z0-9_.-]*(=(?P<inline>.*))?$",
+    re.IGNORECASE,
+)
+_URL_USERINFO = re.compile(r"://([^:/@\s]+):([^@/\s]+)@")
+
+
+def _argv_secrets(command: Sequence[str]) -> list[str]:
+    secrets: list[str] = []
+    tokens = list(command)
+    for index, token in enumerate(tokens):
+        match = _SENSITIVE_FLAG.match(token)
+        if match is not None:
+            inline = match.group("inline")
+            if inline:
+                secrets.append(inline)
+            elif index + 1 < len(tokens):
+                secrets.append(tokens[index + 1])
+        for url in _URL_USERINFO.finditer(token):
+            secrets.append(url.group(2))
+            secrets.append(f"{url.group(1)}:{url.group(2)}")
+    return [secret for secret in secrets if len(secret) >= 6]
+
+
+def _redact(text: str, secrets: Sequence[str] = ()) -> str:
+    text = _PRIVATE_KEY.sub("[redacted]", text)
+    text = _TOKEN.sub("[redacted]", text)
+    text = _KV.sub(lambda m: m.group(1) + m.group(2) + "[redacted]", text)
+    for secret in secrets:
+        text = text.replace(secret, "[redacted]")
+    return _ENTROPY.sub("[redacted]", text)
+
+
+def _classify(done: subprocess.CompletedProcess[str]) -> tuple[JobResult, bool]:
+    """The result, and whether it fell back to the exit code (a crash) rather than the
+    command's own answer."""
+    lines = done.stdout.strip().splitlines()
+    try:
+        if lines:
+            return JobResult.model_validate_json(lines[-1]), False
+        return _by_exit(done), True
+    except ValidationError:
+        return _by_exit(done), True
+
 
 def outcome(done: subprocess.CompletedProcess[str]) -> JobResult:
     """A command whose last line is a JobResult (a materializer's door) is recorded as it
     answered; any other by its exit code (0 succeeded, anything else failed)."""
-    lines = done.stdout.strip().splitlines()
-    try:
-        return JobResult.model_validate_json(lines[-1]) if lines else _by_exit(done)
-    except ValidationError:
-        return _by_exit(done)
+    return _classify(done)[0]
+
+
+def crash_detail(done: subprocess.CompletedProcess[str], command: Sequence[str] = ()) -> str | None:
+    """The crash's own words for the failure record: a bounded, redacted tail of the command's
+    stderr, only when the exit code classified the run as crashed. None when the command
+    answered with a JobResult (its own words stand) or wrote nothing. Redaction covers
+    credential shapes and every secret the invocation itself carried as an argument."""
+    result, fell_back = _classify(done)
+    if not fell_back or result.reason != CRASHED:
+        return None
+    tail = (done.stderr or "").strip()
+    if not tail:
+        return None
+    return _redact(tail[-STDERR_TAIL:], _argv_secrets(command))
 
 
 def _by_exit(done: subprocess.CompletedProcess[str]) -> JobResult:
@@ -174,10 +259,12 @@ class Runner:
         beat.start()
         returncode = None
         error_type = None
+        detail = None
         try:
             done = self._run(command, lost)  # a lost lease stops the command
             returncode = done.returncode
             result = outcome(done)
+            detail = crash_detail(done, command)
         except OSError as error:
             error_type = type(error).__name__
             result = JobResult.failed(CRASHED)
@@ -210,6 +297,7 @@ class Runner:
             started,
             returncode=returncode,
             error_type=error_type,
+            detail=detail,
         )
 
     def _finish(
@@ -220,6 +308,7 @@ class Runner:
         *,
         returncode: int | None = None,
         error_type: str | None = None,
+        detail: str | None = None,
     ) -> RunOrder:
         try:
             return complete(
@@ -231,6 +320,7 @@ class Runner:
                 started,
                 returncode=returncode,
                 error_type=error_type,
+                detail=detail,
             )
         except ConflictError as error:
             lifecycle(

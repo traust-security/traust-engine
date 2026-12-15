@@ -21,8 +21,12 @@ def complete(
     *,
     returncode: int | None = None,
     error_type: str | None = None,
+    detail: str | None = None,
 ) -> RunOrder:
-    """Complete once, preserving the caller's logger, correlation and exception behavior."""
+    """Complete once, preserving the caller's logger, correlation and exception behavior.
+
+    `detail` carries the crashed command's bounded, redacted stderr tail into the terminal
+    execution event — the failure record the crash otherwise leaves empty."""
     assert order.id is not None
     try:
         completed = ops.complete(order.id, worker, result, lease_generation=order.lease_generation)
@@ -51,5 +55,6 @@ def complete(
         status=state,
         returncode=returncode,
         error_type=error_type,
+        detail=detail,
     )
     return completed

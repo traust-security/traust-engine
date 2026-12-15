@@ -1086,3 +1086,23 @@ def test_claim_loop_survives_lost_lease_and_runs_next_order(
     assert records[0] == {"claimed": str(first.id), "lease_lost": True}
     assert records[1]["id"] == str(second.id) and records[1]["state"] == "succeeded"
     assert records[2] == {"claimed": None}
+
+
+def test_crash_detail_is_a_bounded_redacted_stderr_tail() -> None:
+    noisy = "x" * (runner_module.STDERR_TAIL * 3)
+    stderr = f"{noisy}\nTraceback: boom\ntoken=ghp_{'a' * 24}\n"
+    done = subprocess.CompletedProcess(["fixture-command"], 2, "", stderr)
+    detail = runner_module.crash_detail(done)
+    assert detail is not None
+    assert len(detail) <= runner_module.STDERR_TAIL
+    assert "Traceback: boom" in detail
+    assert "ghp_" not in detail and "[redacted]" in detail
+
+
+def test_crash_detail_is_none_when_the_command_answered() -> None:
+    answered = subprocess.CompletedProcess(
+        ["fixture-command"], 3, JobResult.failed("runner-crashed").model_dump_json(), "boom\n"
+    )
+    assert runner_module.crash_detail(answered) is None
+    silent = subprocess.CompletedProcess(["fixture-command"], 0, "done", "")
+    assert runner_module.crash_detail(silent) is None
