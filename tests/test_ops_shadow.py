@@ -35,7 +35,8 @@ from traust_core.v1.models.values import HttpsRepoUrl
 
 from traust_engine.ops import cli
 from traust_engine.ops.controller import is_remediation_run
-from traust_engine.ops.shadow import Tick, compare_routes, compare_runs, outcome
+from traust_engine.ops.runner import outcome
+from traust_engine.ops.shadow import Tick, compare_routes, compare_runs
 
 PACK = Path(__file__).parent / "fixtures" / "packs" / "security-source.yaml"
 T0 = datetime(2026, 10, 1, 6, tzinfo=UTC)
