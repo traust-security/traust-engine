@@ -9,6 +9,7 @@ from datetime import datetime
 from decimal import Decimal
 from uuid import UUID
 
+import pydantic
 from traust_core.v1.context import Clock, OpsService, SpendService
 from traust_core.v1.models.base import Model
 from traust_core.v1.models.common import every_item
@@ -35,7 +36,7 @@ class AdmissionReport(Model):
     # tick's own status line only carries the fleet-wide count; this breakdown is what
     # names the binding constraint per lane (pacing is the per-tick slice, quota the
     # shared fetch bucket). Empty when nothing deferred.
-    deferred_by: dict[str, dict[str, int]] = {}
+    deferred_by: dict[str, dict[str, int]] = pydantic.Field(default_factory=dict)
 
 
 @dataclass
