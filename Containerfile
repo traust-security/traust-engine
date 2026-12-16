@@ -6,7 +6,7 @@
 # built here is copied wholesale into the runtime, and native-extension .so
 # files are ABI-pinned per minor while the venv's script shebangs hardcode
 # the builder's interpreter path.
-FROM registry.access.redhat.com/hi/python:3.12.16-builder@sha256:c6d7f7aeae958db920ce44fa12de1569cff0a4c58e68875f6a0e4bdd473d7154 AS builder
+FROM registry.access.redhat.com/hi/python:3.12.16-builder@sha256:21fe774900b045b88b279ff8c4341270d9cb2232e9a8452203b5a5a1ca3a1bc4 AS builder
 
 ARG UV_VERSION=0.7
 
@@ -65,7 +65,7 @@ RUN case "$TARGETARCH" in \
 # Minimal hardened Python runtime. Runs as a non-root user (UID 65532) by
 # default and ships no package manager, so nothing is installed here.
 # Python minor must match the builder stage above (see note there).
-FROM registry.access.redhat.com/hi/python:3.12.16@sha256:076d2dcf3780943c8e5fe7cb5afacf06b7cf67144ee1c43cf724913c0274af7e
+FROM registry.access.redhat.com/hi/python:3.12.16@sha256:fa826dfeb5ec95154055162e048cb4990ec4007c5a63c533ef5b9dcbd14ca03b
 
 # OCI labels. SOURCE_REVISION and VERSION are supplied by the build.
 ARG SOURCE_REVISION=unknown
