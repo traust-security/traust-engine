@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 import traceback
-from collections.abc import Collection, Iterator, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from datetime import timedelta
 from pathlib import Path
@@ -121,6 +121,22 @@ def _labels(names: Collection[str]) -> str:
     )
 
 
+def _deferred_summary(deferred_by: Mapping[str, Mapping[str, int]]) -> str:
+    """`asset:{pacing}p/{quota}q` for the five alphabetically-first deferred assets, then
+    `+N more`. The pack contract caps neither asset name length nor asset count, so the
+    lifecycle line bounds entries the same way `_labels` bounds the name diagnostics; the
+    JSON pass report keeps the full map."""
+    items = sorted(deferred_by.items())
+    shown = "|".join(
+        f"{name if re.fullmatch(r'[a-z][a-z0-9_-]{0,39}', name) else '?'}"
+        f":{counts.get('pacing', 0)}p/{counts.get('quota', 0)}q"
+        for name, counts in items[:5]
+    )
+    if len(items) > 5:
+        shown += f"|+{len(items) - 5} more"
+    return shown
+
+
 def _passes(args: argparse.Namespace, core: Context, engine: EngineLoop[Any], shadow: bool) -> int:
     while True:
         with correlation_scope(_request_id("tick"), actor_kind=ActorKind.MACHINE):
@@ -142,11 +158,15 @@ def _passes(args: argparse.Namespace, core: Context, engine: EngineLoop[Any], sh
                         f"overdue:{sum(tick.overdue.values())},"
                         f"unrunnable:{len(tick.unrunnable)}"
                     )
-                    withheld = deferred = 0
+                    withheld = deferred = stalled = 0
                 else:
                     report = engine.run_once()
                     tick = report.tick
-                    withheld, deferred = report.admission.withheld, report.admission.deferred
+                    withheld, deferred, stalled = (
+                        report.admission.withheld,
+                        report.admission.deferred,
+                        report.admission.stalled,
+                    )
                     status = (
                         f"planned:{tick.planned},routed:{tick.routed},"
                         f"unrouted:{tick.unrouted},refused:{tick.refused_again},"
@@ -156,17 +176,16 @@ def _passes(args: argparse.Namespace, core: Context, engine: EngineLoop[Any], sh
                         f"admitted:{report.admission.admitted},"
                         f"approval:{report.admission.awaiting_approval},"
                         f"withheld:{withheld},"
-                        f"deferred:{deferred},requeued:{report.requeued}"
+                        f"deferred:{deferred},stalled:{stalled},"
+                        f"requeued:{report.requeued}"
                     )
                     if report.admission.deferred_by:
                         # The per-lane binding constraint: {asset}={pacing}p/{quota}q. The
                         # fleet-wide deferred count names nothing; the by-asset split names
                         # the asset and the kind of gate (its per-tick slice vs a shared
-                        # fetch bucket) a lane is starving on.
-                        status += ",deferred_by:" + "|".join(
-                            f"{name}:{counts.get('pacing', 0)}p/{counts.get('quota', 0)}q"
-                            for name, counts in sorted(report.admission.deferred_by.items())
-                        )
+                        # fetch bucket) a lane is starving on. Bounded like _labels; the
+                        # JSON pass report carries the full map.
+                        status += ",deferred_by:" + _deferred_summary(report.admission.deferred_by)
                 for label, names in (
                     ("stale", tick.stale),
                     ("overdue", tick.overdue),
@@ -175,14 +194,19 @@ def _passes(args: argparse.Namespace, core: Context, engine: EngineLoop[Any], sh
                     if names:
                         status += f",{label}_assets:{_labels(names)}"
                 print(report.model_dump_json(), flush=True)
-                # Starvation signals only: a lane past its freshness SLO (stale/overdue),
-                # one the pack runs no asset for (unrunnable), or a budget refusal
-                # (withheld). Deferrals are the pacing design working — designed pacing
-                # defers every tick, so counting them here fans steady ticks into
-                # WARNING and drowns the starvation signal in designed behavior.
-                # `deferred` stays informational in the status line and the JSON report
-                # (with its per-asset/per-gate breakdown).
-                unhealthy = bool(tick.stale or tick.overdue or tick.unrunnable or withheld)
+                # Starvation signals: a lane past its freshness SLO (stale/overdue),
+                # one the pack runs no asset for (unrunnable), a budget refusal
+                # (withheld), or a planned order deferred past ADMISSION_STALL_AFTER
+                # (stalled — the age signal for lanes with no freshness.fail, e.g.
+                # diff_scan_quarterly). Routine deferrals stay informational:
+                # designed pacing defers every tick, so counting them here fans
+                # steady ticks into WARNING and drowns the starvation signal in
+                # designed behavior. `deferred` stays in the status line and the
+                # JSON report (with its per-asset/per-gate breakdown, bounded to
+                # the five worst entries).
+                unhealthy = bool(
+                    tick.stale or tick.overdue or tick.unrunnable or withheld or stalled
+                )
                 lifecycle(
                     log,
                     "tick",
