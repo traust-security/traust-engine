@@ -158,6 +158,15 @@ def _passes(args: argparse.Namespace, core: Context, engine: EngineLoop[Any], sh
                         f"withheld:{withheld},"
                         f"deferred:{deferred},requeued:{report.requeued}"
                     )
+                    if report.admission.deferred_by:
+                        # The per-lane binding constraint: {asset}={pacing}p/{quota}q. The
+                        # fleet-wide deferred count names nothing; the by-asset split names
+                        # the asset and the kind of gate (its per-tick slice vs a shared
+                        # fetch bucket) a lane is starving on.
+                        status += ",deferred_by:" + "|".join(
+                            f"{name}:{counts.get('pacing', 0)}p/{counts.get('quota', 0)}q"
+                            for name, counts in sorted(report.admission.deferred_by.items())
+                        )
                 for label, names in (
                     ("stale", tick.stale),
                     ("overdue", tick.overdue),
@@ -166,9 +175,14 @@ def _passes(args: argparse.Namespace, core: Context, engine: EngineLoop[Any], sh
                     if names:
                         status += f",{label}_assets:{_labels(names)}"
                 print(report.model_dump_json(), flush=True)
-                unhealthy = bool(
-                    tick.stale or tick.overdue or tick.unrunnable or withheld or deferred
-                )
+                # Starvation signals only: a lane past its freshness SLO (stale/overdue),
+                # one the pack runs no asset for (unrunnable), or a budget refusal
+                # (withheld). Deferrals are the pacing design working — designed pacing
+                # defers every tick, so counting them here fans steady ticks into
+                # WARNING and drowns the starvation signal in designed behavior.
+                # `deferred` stays informational in the status line and the JSON report
+                # (with its per-asset/per-gate breakdown).
+                unhealthy = bool(tick.stale or tick.overdue or tick.unrunnable or withheld)
                 lifecycle(
                     log,
                     "tick",

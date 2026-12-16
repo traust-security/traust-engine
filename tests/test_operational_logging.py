@@ -453,6 +453,53 @@ def test_unhealthy_admission_tick_survives_warning_only_logging(
     assert "withheld:1" in ticks[0]["status"]
 
 
+def test_deferred_only_tick_is_not_unhealthy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deferrals are designed pacing, not starvation: a tick whose only pressure is
+    designed deferrals logs at INFO, not WARNING."""
+    monkeypatch.setattr(
+        EngineLoop,
+        "run_once",
+        lambda _: PassReport(
+            requeued=0,
+            tick=TickReport(),
+            admission=AdmissionReport(deferred=3, deferred_by={"repo_state": {"quota": 3}}),
+        ),
+    )
+    log_file = tmp_path / "deferred-only.log"
+    core_file = _core_file(tmp_path, log_file, level="WARNING")
+    assert (
+        cli.main(["run", "--once", "--core", str(core_file), "--pack", str(_pass_pack(tmp_path))])
+        == 0
+    )
+    # an INFO-level tick leaves nothing in a WARNING-only log: deferred alone is healthy
+    assert [row for row in _rows(log_file) if row["operation"] == "engine.tick"] == []
+
+
+def test_overdue_tick_is_unhealthy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Starvation signals stay loud: a lane past its freshness SLO logs at WARNING."""
+    monkeypatch.setattr(
+        EngineLoop,
+        "run_once",
+        lambda _: PassReport(
+            requeued=0,
+            tick=TickReport(overdue={"repo_state": 3}),
+            admission=AdmissionReport(deferred=3, deferred_by={"repo_state": {"quota": 3}}),
+        ),
+    )
+    log_file = tmp_path / "overdue.log"
+    core_file = _core_file(tmp_path, log_file, level="WARNING")
+    assert (
+        cli.main(["run", "--once", "--core", str(core_file), "--pack", str(_pass_pack(tmp_path))])
+        == 0
+    )
+    ticks = [row for row in _rows(log_file) if row["operation"] == "engine.tick"]
+    assert len(ticks) == 1 and ticks[0]["level"] == "WARNING"
+
+
 def test_failed_tick_output_does_not_log_completion(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

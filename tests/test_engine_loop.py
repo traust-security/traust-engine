@@ -160,6 +160,43 @@ def test_quota_refills_and_admits_the_deferred_order(tmp_path: Path) -> None:
     assert _orders(services, OrderState.PLANNED) == []
 
 
+def test_deferrals_name_the_asset_and_the_gate(tmp_path: Path) -> None:
+    """The by-asset deferral breakdown: which asset starved, and on which gate —
+    pacing (its per-tick slice) or quota (a shared fetch bucket)."""
+    clock = Clock()
+    services = _context(tmp_path, clock).services()
+    _repositories(services, 3)
+    report = EngineLoop(services, clock, Pack.load(PACK)).run_once()
+
+    assert report.admission.deferred == 1
+    assert report.admission.deferred_by == {"repo_state": {"quota": 1}}
+
+    # exact per-asset attribution for several orders starved on one gate
+    fixture = yaml.safe_load(PACK.read_text())
+    fixture["assets"]["repo_state"]["admission"]["quota"]["per_hour"] = 1
+    path = tmp_path / "assets.yaml"
+    path.write_text(yaml.safe_dump(fixture))
+    tight = Pack.load(path)
+    services2 = _context(tmp_path / "second", clock).services()
+    _repositories(services2, 3)
+    again = EngineLoop(services2, clock, tight).run_once()
+    assert again.admission.deferred_by == {"repo_state": {"quota": 2}}
+
+
+def test_pacing_deferrals_are_attributed_to_pacing(tmp_path: Path) -> None:
+    fixture = yaml.safe_load(PACK.read_text())
+    fixture["assets"]["repo_state"]["admission"]["pacing"] = {"per_tick": 1}
+    path = tmp_path / "assets.yaml"
+    path.write_text(yaml.safe_dump(fixture))
+    pack = Pack.load(path)
+    clock = Clock()
+    services = _context(tmp_path, clock).services()
+    _repositories(services, 3)
+    report = EngineLoop(services, clock, pack).run_once()
+
+    assert report.admission.deferred_by.get("repo_state", {}).get("pacing", 0) >= 2
+
+
 def test_quota_is_per_forge_host(tmp_path: Path) -> None:
     clock = Clock()
     services = _context(tmp_path, clock).services()
