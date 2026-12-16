@@ -477,9 +477,7 @@ def test_deferred_only_tick_is_not_unhealthy(
     assert [row for row in _rows(log_file) if row["operation"] == "engine.tick"] == []
 
 
-def test_overdue_tick_is_unhealthy(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_overdue_tick_is_unhealthy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Starvation signals stay loud: a lane past its freshness SLO logs at WARNING."""
     monkeypatch.setattr(
         EngineLoop,
