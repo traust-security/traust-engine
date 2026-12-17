@@ -7,6 +7,7 @@ fetched once per node."""
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import os
 import re
@@ -17,6 +18,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from contextvars import copy_context
 from datetime import timedelta
 from time import perf_counter
+from typing import IO
 from uuid import UUID
 
 from pydantic import ValidationError
@@ -30,6 +32,7 @@ from traust_core.v1.models.operations import (
     WorkerId,
 )
 from traust_core.v1.models.values import HttpsRepoUrl
+from traust_core.v1.services.artifact_publishing import RedactionPolicy
 
 from traust_engine.ops.completion import complete
 from traust_engine.ops.events import execution_scope, lifecycle
@@ -330,26 +333,80 @@ def _run(command: list[str], cancel: threading.Event) -> subprocess.CompletedPro
     command and everything in its process group are stopped (SIGTERM, then SIGKILL after
     STOP_GRACE). The command is stopped the same way when this runner is interrupted while it
     runs (Ctrl-C, a single-shot claim's SIGTERM, an error), because its own session does not
-    receive the runner's terminal or group signals. Its stderr is the runner's own, so what
-    the command logs reaches the runner's log; stdout is captured for its JobResult."""
-    process = subprocess.Popen(
-        command,
-        stdout=subprocess.PIPE,
-        text=True,
-        start_new_session=_GROUPS,
-    )
+    receive the runner's terminal or group signals. stdout is captured for its JobResult; each
+    stderr line goes to the runner's own log as it is written (`_forward`)."""
+    read_fd, write_fd = os.pipe()
+    try:
+        process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=write_fd,
+            text=True,
+            start_new_session=_GROUPS,
+        )
+    finally:
+        os.close(write_fd)  # the command holds the only write end: its exit ends the stream
+    stderr = os.fdopen(read_fd, "rb")
+    forward = threading.Thread(target=copy_context().run, args=(_forward, stderr), daemon=True)
+    forward.start()
+    try:
+        return _waited(command, process, cancel)
+    finally:
+        # work the command left behind may hold the stream open: never wait on it past DRAIN
+        # (the forwarder closes the stream itself once its last writer is gone)
+        forward.join(timeout=DRAIN.total_seconds())
+
+
+def _waited(
+    command: list[str], process: subprocess.Popen[str], cancel: threading.Event
+) -> subprocess.CompletedProcess[str]:
     try:
         while not cancel.is_set():
             try:
-                stdout, stderr = process.communicate(timeout=_POLL)
+                stdout, _ = process.communicate(timeout=_POLL)
             except subprocess.TimeoutExpired:
                 continue
-            return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
-        stdout, stderr = _stop(process)
-        return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+            return subprocess.CompletedProcess(command, process.returncode, stdout)
+        stdout, _ = _stop(process)
+        return subprocess.CompletedProcess(command, process.returncode, stdout)
     except BaseException:
         _stop(process)
         raise
+
+
+# A read stops at this many bytes, and a logged line at this many characters: one runaway line
+# never floods the log. Redaction reads the whole read, so a cut never halves a secret it sees.
+_READ_CAP = 1 << 20
+_LINE_CAP = 8192
+_REDACTION = RedactionPolicy()
+
+
+def _forward(stream: IO[bytes]) -> None:
+    """Each stderr line of a command into the runner's log, so it follows the runner's logging
+    config (outputs, JSON format, the order's correlation): redacted before it is written, by
+    the secret-redaction owner's policy, at the level a core log record states, else a
+    warning (free text on stderr is a diagnostic)."""
+    with stream:  # this thread's to close: the stream ends when its last writer exits
+        for raw in iter(lambda: stream.readline(_READ_CAP), b""):
+            line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+            if line:
+                safe = _REDACTION.redact(line.encode("utf-8")).payload.decode("utf-8")
+                log.log(
+                    _level_of(line),
+                    "%s",
+                    safe[:_LINE_CAP],
+                    extra={"operation": "engine.command_output"},
+                )
+
+
+def _level_of(line: str) -> int:
+    """The level a core JSON log record states; a warning for anything else."""
+    try:
+        record = json.loads(line)
+    except ValueError:
+        return logging.WARNING
+    level = logging.getLevelName(record.get("level", "")) if isinstance(record, dict) else None
+    return level if isinstance(level, int) else logging.WARNING
 
 
 def _stop(process: subprocess.Popen[str]) -> tuple[str, str]:

@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import logging
 import os
 import queue
 import shutil
@@ -465,12 +466,31 @@ def test_a_single_shot_claim_exits_on_term() -> None:
     assert raised.value.code == 128 + signal.SIGTERM
 
 
-def test_the_command_runner_returns_a_finished_command_unchanged(
-    capfd: pytest.CaptureFixture[str],
-) -> None:
-    done = runner_module._run(["sh", "-c", "echo out; echo err >&2; exit 3"], threading.Event())
+def test_the_command_runner_returns_a_finished_command_unchanged() -> None:
+    done = runner_module._run(["sh", "-c", "echo out; exit 3"], threading.Event())
     assert (done.returncode, done.stdout) == (3, "out\n")
-    assert capfd.readouterr().err == "err\n"  # the command's log reaches the runner's log
+
+
+def test_a_commands_stderr_reaches_the_runners_log_redacted_at_its_level(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The command's stderr follows the runner's logging config: each line is a record of the
+    runner's logger, a secret redacted by the secret-redaction owner's policy before it is
+    written, at the level a core JSON record states (free text is a warning)."""
+    token = "ghp_" + "a" * 36
+    script = (
+        'echo \'{"level": "INFO", "operation": "impact.record", "message": "recorded"}\' >&2; '
+        f"echo 'clone https://user:hunter2@example.com/r failed {token}' >&2; echo out"
+    )
+    with caplog.at_level(logging.DEBUG, logger="traust_engine.ops.runner"):
+        done = runner_module._run(["sh", "-c", script], threading.Event())
+    assert done.stdout == "out\n"  # stdout stays the JobResult channel
+    forwarded = [
+        r for r in caplog.records if getattr(r, "operation", None) == "engine.command_output"
+    ]
+    assert [r.levelno for r in forwarded] == [logging.INFO, logging.WARNING]
+    assert '"operation": "impact.record"' in forwarded[0].getMessage()
+    assert "hunter2" not in forwarded[1].getMessage() and token not in forwarded[1].getMessage()
 
 
 def test_a_failed_heartbeat_keeps_renewing_the_lease(context: Context) -> None:
