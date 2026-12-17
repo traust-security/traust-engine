@@ -330,11 +330,11 @@ def _run(command: list[str], cancel: threading.Event) -> subprocess.CompletedPro
     command and everything in its process group are stopped (SIGTERM, then SIGKILL after
     STOP_GRACE). The command is stopped the same way when this runner is interrupted while it
     runs (Ctrl-C, a single-shot claim's SIGTERM, an error), because its own session does not
-    receive the runner's terminal or group signals."""
+    receive the runner's terminal or group signals. Its stderr is the runner's own, so what
+    the command logs reaches the runner's log; stdout is captured for its JobResult."""
     process = subprocess.Popen(
         command,
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
         text=True,
         start_new_session=_GROUPS,
     )

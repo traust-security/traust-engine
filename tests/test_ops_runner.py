@@ -465,9 +465,12 @@ def test_a_single_shot_claim_exits_on_term() -> None:
     assert raised.value.code == 128 + signal.SIGTERM
 
 
-def test_the_command_runner_returns_a_finished_command_unchanged() -> None:
+def test_the_command_runner_returns_a_finished_command_unchanged(
+    capfd: pytest.CaptureFixture[str],
+) -> None:
     done = runner_module._run(["sh", "-c", "echo out; echo err >&2; exit 3"], threading.Event())
-    assert (done.returncode, done.stdout, done.stderr) == (3, "out\n", "err\n")
+    assert (done.returncode, done.stdout) == (3, "out\n")
+    assert capfd.readouterr().err == "err\n"  # the command's log reaches the runner's log
 
 
 def test_a_failed_heartbeat_keeps_renewing_the_lease(context: Context) -> None:
