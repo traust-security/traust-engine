@@ -47,11 +47,20 @@ from traust_core.v1.models.operations import (
 from traust_core.v1.models.values import GitSha, HttpsRepoUrl
 from traust_core.v1.models.vocabulary import ActorKind
 from traust_core.v1.repositories.contract import SqlTraustUnitOfWork
+from traust_core.v1.services.artifact_publishing import RedactionPolicy
 
 from traust_engine.ops import cli
 from traust_engine.ops import runner as runner_module
 from traust_engine.ops.pack import Pack
 from traust_engine.ops.runner import Runner, UnresolvedParam, argv, runnable
+
+_POLICY = RedactionPolicy()
+
+
+def _run(command: list[str], cancel: threading.Event) -> subprocess.CompletedProcess[str]:
+    """The runner's command door with the redaction Services gives it."""
+    return runner_module._run(command, cancel, redact=lambda data: _POLICY.redact(data).payload)
+
 
 PACK = Path(__file__).parent / "fixtures" / "packs" / "security-source.yaml"
 MODELS = Path(__file__).parent / "fixtures" / "config" / "model-registry.yaml"
@@ -80,7 +89,7 @@ class Commands:
         self.seen: list[list[str]] = []
 
     def __call__(
-        self, command: list[str], cancel: threading.Event | None = None
+        self, command: list[str], cancel: threading.Event | None = None, **_: object
     ) -> subprocess.CompletedProcess[str]:
         self.seen.append(command)
         time.sleep(self.delay)
@@ -291,7 +300,9 @@ def test_an_unresolved_param_fails_the_order(context: Context, tmp_path: Path) -
 def test_a_command_that_cannot_start_fails_the_order(context: Context) -> None:
     _submit(context, "feeds_cache")
 
-    def missing(command: list[str], cancel: object = None) -> subprocess.CompletedProcess[str]:
+    def missing(
+        command: list[str], cancel: object = None, **_: object
+    ) -> subprocess.CompletedProcess[str]:
         raise FileNotFoundError(command[0])
 
     runner = Runner(
@@ -318,7 +329,7 @@ def test_the_lease_is_renewed_while_the_command_runs(context: Context) -> None:
         return renewal
 
     def until_renewed(
-        command: list[str], cancel: object = None
+        command: list[str], cancel: object = None, **_: object
     ) -> subprocess.CompletedProcess[str]:
         # runs until two renewals land, not for a fixed time a loaded parallel run can outlast
         assert renewed.wait(10)
@@ -345,7 +356,9 @@ def test_a_lost_lease_stops_the_running_command(context: Context) -> None:
 
     signalled: list[bool] = []
 
-    def run(command: list[str], cancel: threading.Event) -> subprocess.CompletedProcess[str]:
+    def run(
+        command: list[str], cancel: threading.Event, **_: object
+    ) -> subprocess.CompletedProcess[str]:
         signalled.append(cancel.wait(5))  # the real _run stops the process group here
         return subprocess.CompletedProcess(command, -15, "", "")
 
@@ -365,7 +378,7 @@ def test_the_command_runner_stops_the_whole_group_when_cancelled(tmp_path: Path)
     timer = threading.Timer(0.3, cancel.set)
     timer.start()
     started = time.monotonic()
-    done = runner_module._run(["sh", "-c", f"sleep 30 & echo $! > {child}; wait"], cancel)
+    done = _run(["sh", "-c", f"sleep 30 & echo $! > {child}; wait"], cancel)
     timer.cancel()
     assert time.monotonic() - started < 5 and done.returncode != 0
     assert _gone(int(child.read_text())), "the command's own child outlived the cancelled run"
@@ -392,7 +405,7 @@ def test_a_lost_lease_stops_work_the_command_left_running(tmp_path: Path) -> Non
     cancel = threading.Event()
     threading.Timer(0.3, cancel.set).start()
     started = time.monotonic()
-    runner_module._run(["sh", "-c", f"sleep 30 & echo $! > {helper}; exit 0"], cancel)
+    _run(["sh", "-c", f"sleep 30 & echo $! > {helper}; exit 0"], cancel)
     assert time.monotonic() - started < 5
     assert _gone(int(helper.read_text())), "the command's background work survived the lost lease"
 
@@ -407,7 +420,7 @@ def test_a_lost_lease_kills_group_members_that_ignore_term(tmp_path: Path) -> No
         f"(trap '' TERM; exec >/dev/null 2>&1; sleep 30) & echo $! > {helper}; "
         "trap 'exit 0' TERM; while :; do sleep 0.1; done"
     )
-    runner_module._run(["sh", "-c", script], cancel)
+    _run(["sh", "-c", script], cancel)
     assert _gone(int(helper.read_text())), "a TERM-ignoring member survived the lost lease"
 
 
@@ -430,9 +443,7 @@ def test_an_interrupted_runner_stops_its_command(tmp_path: Path) -> None:
         patch.setattr(subprocess.Popen, "communicate", communicate)
         started = time.monotonic()
         with pytest.raises(KeyboardInterrupt):
-            runner_module._run(
-                ["sh", "-c", f"sleep 30 & echo $! > {child}; wait"], threading.Event()
-            )
+            _run(["sh", "-c", f"sleep 30 & echo $! > {child}; wait"], threading.Event())
     assert time.monotonic() - started < 5
     assert _gone(int(child.read_text())), "the interrupted run's child kept running"
 
@@ -453,7 +464,7 @@ def test_a_stopped_command_whose_escaped_child_holds_its_output_returns(tmp_path
         patch.setattr(runner_module, "STOP_GRACE", timedelta(seconds=0.5))
         patch.setattr(runner_module, "DRAIN", timedelta(seconds=0.5))
         started = time.monotonic()
-        runner_module._run([sys.executable, "-c", script], cancel)
+        _run([sys.executable, "-c", script], cancel)
     try:
         assert time.monotonic() - started < 5
     finally:
@@ -467,7 +478,7 @@ def test_a_single_shot_claim_exits_on_term() -> None:
 
 
 def test_the_command_runner_returns_a_finished_command_unchanged() -> None:
-    done = runner_module._run(["sh", "-c", "echo out; exit 3"], threading.Event())
+    done = _run(["sh", "-c", "echo out; exit 3"], threading.Event())
     assert (done.returncode, done.stdout) == (3, "out\n")
 
 
@@ -483,7 +494,7 @@ def test_a_commands_stderr_reaches_the_runners_log_redacted_at_its_level(
         f"echo 'clone https://user:hunter2@example.com/r failed {token}' >&2; echo out"
     )
     with caplog.at_level(logging.DEBUG, logger="traust_engine.ops.runner"):
-        done = runner_module._run(["sh", "-c", script], threading.Event())
+        done = _run(["sh", "-c", script], threading.Event())
     assert done.stdout == "out\n"  # stdout stays the JobResult channel
     forwarded = [
         r for r in caplog.records if getattr(r, "operation", None) == "engine.command_output"
@@ -491,6 +502,26 @@ def test_a_commands_stderr_reaches_the_runners_log_redacted_at_its_level(
     assert [r.levelno for r in forwarded] == [logging.INFO, logging.WARNING]
     assert '"operation": "impact.record"' in forwarded[0].getMessage()
     assert "hunter2" not in forwarded[1].getMessage() and token not in forwarded[1].getMessage()
+
+
+def test_a_secret_cut_by_the_read_cap_never_reaches_the_log(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A line longer than one read is logged from its first read only: a token the cap cuts
+    in two never has its tail written as a line of its own."""
+    tail = "b" * 36
+    script = (
+        f'{sys.executable} -c "import sys; '
+        f"sys.stderr.write('x' * ({runner_module._READ_CAP} - 10) + 'ghp_' + '{tail}' + '\\n')\""
+    )
+    with caplog.at_level(logging.DEBUG, logger="traust_engine.ops.runner"):
+        _run(["sh", "-c", script], threading.Event())
+    forwarded = [
+        r.getMessage()
+        for r in caplog.records
+        if getattr(r, "operation", None) == "engine.command_output"
+    ]
+    assert len(forwarded) == 1 and not any(tail[:20] in m for m in forwarded)
 
 
 def test_a_failed_heartbeat_keeps_renewing_the_lease(context: Context) -> None:
@@ -510,7 +541,7 @@ def test_a_failed_heartbeat_keeps_renewing_the_lease(context: Context) -> None:
     renewed = threading.Event()
 
     def until_renewed(
-        command: list[str], cancel: object = None
+        command: list[str], cancel: object = None, **_: object
     ) -> subprocess.CompletedProcess[str]:
         # runs until a renewal after the failed one lands (not a fixed sleep: a loaded
         # parallel run can starve the heartbeat thread for a fixed window)
@@ -627,7 +658,7 @@ def test_old_command_cannot_complete_a_same_worker_reclaim(tmp_path: Path) -> No
     lease = timedelta(minutes=5)
 
     def reclaim_while_running(
-        command: list[str], cancel: object = None
+        command: list[str], cancel: object = None, **_: object
     ) -> subprocess.CompletedProcess[str]:
         clock.at += 2 * lease
         replacement = ops.claim(WORKER, lease, order_id=order.id)
@@ -663,7 +694,7 @@ def test_heartbeat_lease_loss_skips_doomed_completion(context: Context) -> None:
     services.ops.complete = record_complete  # type: ignore[method-assign]
 
     def wait_for_heartbeat(
-        command: list[str], cancel: object = None
+        command: list[str], cancel: object = None, **_: object
     ) -> subprocess.CompletedProcess[str]:
         assert heartbeat_seen.wait(timeout=2.0)
         return subprocess.CompletedProcess(command, 0, "", "")
@@ -911,7 +942,9 @@ def test_a_repositorys_orders_wait_while_their_holder_runs(context: Context) -> 
     _order(context, "diff_scan", app, priority=1)
     running, gate = threading.Event(), threading.Event()
 
-    def gated(command: list[str], cancel: object = None) -> subprocess.CompletedProcess[str]:
+    def gated(
+        command: list[str], cancel: object = None, **_: object
+    ) -> subprocess.CompletedProcess[str]:
         running.set()
         gate.wait()
         return subprocess.CompletedProcess(command, 0, JobResult.succeeded().model_dump_json(), "")
@@ -1029,7 +1062,7 @@ def test_claim_from_the_cli_reports_lost_lease_without_crashing(
     assert order.id is not None
 
     def reclaim_mid_run(
-        command: list[str], cancel: object = None
+        command: list[str], cancel: object = None, **_: object
     ) -> subprocess.CompletedProcess[str]:
         ops = Context.from_file(core).services().ops
         with SqlTraustUnitOfWork(Context.from_file(core).database) as uow:
@@ -1062,7 +1095,9 @@ def test_claim_loop_survives_lost_lease_and_runs_next_order(
     assert first.id is not None and second.id is not None
     calls = 0
 
-    def run_cmd(command: list[str], cancel: object = None) -> subprocess.CompletedProcess[str]:
+    def run_cmd(
+        command: list[str], cancel: object = None, **_: object
+    ) -> subprocess.CompletedProcess[str]:
         nonlocal calls
         calls += 1
         if calls == 1:

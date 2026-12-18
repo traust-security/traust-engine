@@ -17,6 +17,7 @@ import threading
 from collections.abc import Callable, Collection, Mapping, Sequence
 from contextvars import copy_context
 from datetime import timedelta
+from functools import partial
 from time import perf_counter
 from typing import IO
 from uuid import UUID
@@ -32,7 +33,6 @@ from traust_core.v1.models.operations import (
     WorkerId,
 )
 from traust_core.v1.models.values import HttpsRepoUrl
-from traust_core.v1.services.artifact_publishing import RedactionPolicy
 
 from traust_engine.ops.completion import complete
 from traust_engine.ops.events import execution_scope, lifecycle
@@ -126,7 +126,9 @@ class Runner:
         self._worker = worker
         self._lease_for = lease_for
         self._hosts = tuple(hosts)
-        self._run = run or _run
+        self._run = run or partial(
+            _run, redact=lambda data: services.redaction.redact(data).payload
+        )
         self._labels = tuple(labels)
         self._assets = None if assets is None else frozenset(assets)
 
@@ -326,7 +328,9 @@ _POLL = 0.5  # seconds between checks of the lost-lease flag while a command run
 _GROUPS = hasattr(os, "killpg")
 
 
-def _run(command: list[str], cancel: threading.Event) -> subprocess.CompletedProcess[str]:
+def _run(
+    command: list[str], cancel: threading.Event, redact: Callable[[bytes], bytes]
+) -> subprocess.CompletedProcess[str]:
     """Run the command to completion, unless `cancel` is set first: a lost lease means Core has
     handed the order to a new claim, and Core fences only writes carrying the old generation.
     Effects outside Core (forge pushes, pull requests, model spend) are not fenced, so the
@@ -334,7 +338,7 @@ def _run(command: list[str], cancel: threading.Event) -> subprocess.CompletedPro
     STOP_GRACE). The command is stopped the same way when this runner is interrupted while it
     runs (Ctrl-C, a single-shot claim's SIGTERM, an error), because its own session does not
     receive the runner's terminal or group signals. stdout is captured for its JobResult; each
-    stderr line goes to the runner's own log as it is written (`_forward`)."""
+    stderr line goes to the runner's own log as it is written, through `redact` (`_forward`)."""
     read_fd, write_fd = os.pipe()
     try:
         process = subprocess.Popen(
@@ -347,7 +351,9 @@ def _run(command: list[str], cancel: threading.Event) -> subprocess.CompletedPro
     finally:
         os.close(write_fd)  # the command holds the only write end: its exit ends the stream
     stderr = os.fdopen(read_fd, "rb")
-    forward = threading.Thread(target=copy_context().run, args=(_forward, stderr), daemon=True)
+    forward = threading.Thread(
+        target=copy_context().run, args=(_forward, stderr, redact), daemon=True
+    )
     forward.start()
     try:
         return _waited(command, process, cancel)
@@ -375,28 +381,29 @@ def _waited(
 
 
 # A read stops at this many bytes, and a logged line at this many characters: one runaway line
-# never floods the log. Redaction reads the whole read, so a cut never halves a secret it sees.
+# never floods the log. Only a line's first read is logged, redacted whole: the rest of a line
+# longer than one read is never written, so a cut can't hand a secret's tail to the log.
 _READ_CAP = 1 << 20
 _LINE_CAP = 8192
-_REDACTION = RedactionPolicy()
 
 
-def _forward(stream: IO[bytes]) -> None:
+def _forward(stream: IO[bytes], redact: Callable[[bytes], bytes]) -> None:
     """Each stderr line of a command into the runner's log, so it follows the runner's logging
     config (outputs, JSON format, the order's correlation): redacted before it is written, by
-    the secret-redaction owner's policy, at the level a core log record states, else a
-    warning (free text on stderr is a diagnostic)."""
+    the secret-redaction owner's policy (Services.redaction), at the level a core log record
+    states, else a warning (free text on stderr is a diagnostic)."""
     with stream:  # this thread's to close: the stream ends when its last writer exits
+        continued = False
         for raw in iter(lambda: stream.readline(_READ_CAP), b""):
-            line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
-            if line:
-                safe = _REDACTION.redact(line.encode("utf-8")).payload.decode("utf-8")
+            if not continued and (line := raw.rstrip(b"\r\n")):
+                safe = redact(line).decode("utf-8", errors="replace")
                 log.log(
-                    _level_of(line),
+                    _level_of(safe),
                     "%s",
                     safe[:_LINE_CAP],
                     extra={"operation": "engine.command_output"},
                 )
+            continued = not raw.endswith(b"\n")
 
 
 def _level_of(line: str) -> int:
