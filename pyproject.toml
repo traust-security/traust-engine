@@ -21,7 +21,7 @@ traust-engine = "traust_engine.ops.cli:main"
 dev = ["pytest>=9.1.1", "pytest-xdist>=3", "ruff>=0.6", "vulture>=2.16"]
 
 [tool.uv.sources]
-traust-core = { git = "https://github.com/traust-security/traust-core.git", rev = "d5c1c783d8d5df6e9365d5a80e467c48f11bcd48" }
+traust-core = { git = "https://github.com/traust-security/traust-core.git", rev = "61c75af2fc352023e00bc7ff0d414c27cf9236ef" }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/traust_engine"]
