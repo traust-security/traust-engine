@@ -7,6 +7,7 @@ fetched once per node."""
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import os
 import re
@@ -16,7 +17,9 @@ import threading
 from collections.abc import Callable, Collection, Mapping, Sequence
 from contextvars import copy_context
 from datetime import timedelta
+from functools import partial
 from time import perf_counter
+from typing import IO
 from uuid import UUID
 
 from pydantic import ValidationError
@@ -123,7 +126,9 @@ class Runner:
         self._worker = worker
         self._lease_for = lease_for
         self._hosts = tuple(hosts)
-        self._run = run or _run
+        self._run = run or partial(
+            _run, redact=lambda data: services.redaction.redact(data).payload
+        )
         self._labels = tuple(labels)
         self._assets = None if assets is None else frozenset(assets)
 
@@ -323,33 +328,92 @@ _POLL = 0.5  # seconds between checks of the lost-lease flag while a command run
 _GROUPS = hasattr(os, "killpg")
 
 
-def _run(command: list[str], cancel: threading.Event) -> subprocess.CompletedProcess[str]:
+def _run(
+    command: list[str], cancel: threading.Event, redact: Callable[[bytes], bytes]
+) -> subprocess.CompletedProcess[str]:
     """Run the command to completion, unless `cancel` is set first: a lost lease means Core has
     handed the order to a new claim, and Core fences only writes carrying the old generation.
     Effects outside Core (forge pushes, pull requests, model spend) are not fenced, so the
     command and everything in its process group are stopped (SIGTERM, then SIGKILL after
     STOP_GRACE). The command is stopped the same way when this runner is interrupted while it
     runs (Ctrl-C, a single-shot claim's SIGTERM, an error), because its own session does not
-    receive the runner's terminal or group signals."""
-    process = subprocess.Popen(
-        command,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=_GROUPS,
+    receive the runner's terminal or group signals. stdout is captured for its JobResult; each
+    stderr line goes to the runner's own log as it is written, through `redact` (`_forward`)."""
+    read_fd, write_fd = os.pipe()
+    try:
+        process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=write_fd,
+            text=True,
+            start_new_session=_GROUPS,
+        )
+    finally:
+        os.close(write_fd)  # the command holds the only write end: its exit ends the stream
+    stderr = os.fdopen(read_fd, "rb")
+    forward = threading.Thread(
+        target=copy_context().run, args=(_forward, stderr, redact), daemon=True
     )
+    forward.start()
+    try:
+        return _waited(command, process, cancel)
+    finally:
+        # work the command left behind may hold the stream open: never wait on it past DRAIN
+        # (the forwarder closes the stream itself once its last writer is gone)
+        forward.join(timeout=DRAIN.total_seconds())
+
+
+def _waited(
+    command: list[str], process: subprocess.Popen[str], cancel: threading.Event
+) -> subprocess.CompletedProcess[str]:
     try:
         while not cancel.is_set():
             try:
-                stdout, stderr = process.communicate(timeout=_POLL)
+                stdout, _ = process.communicate(timeout=_POLL)
             except subprocess.TimeoutExpired:
                 continue
-            return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
-        stdout, stderr = _stop(process)
-        return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+            return subprocess.CompletedProcess(command, process.returncode, stdout)
+        stdout, _ = _stop(process)
+        return subprocess.CompletedProcess(command, process.returncode, stdout)
     except BaseException:
         _stop(process)
         raise
+
+
+# A read stops at this many bytes, and a logged line at this many characters: one runaway line
+# never floods the log. Only a line's first read is logged, redacted whole: the rest of a line
+# longer than one read is never written, so a cut can't hand a secret's tail to the log.
+_READ_CAP = 1 << 20
+_LINE_CAP = 8192
+
+
+def _forward(stream: IO[bytes], redact: Callable[[bytes], bytes]) -> None:
+    """Each stderr line of a command into the runner's log, so it follows the runner's logging
+    config (outputs, JSON format, the order's correlation): redacted before it is written, by
+    the secret-redaction owner's policy (Services.redaction), at the level a core log record
+    states, else a warning (free text on stderr is a diagnostic)."""
+    with stream:  # this thread's to close: the stream ends when its last writer exits
+        continued = False
+        for raw in iter(lambda: stream.readline(_READ_CAP), b""):
+            if not continued and (line := raw.rstrip(b"\r\n")):
+                safe = redact(line).decode("utf-8", errors="replace")
+                log.log(
+                    _level_of(safe),
+                    "%s",
+                    safe[:_LINE_CAP],
+                    extra={"operation": "engine.command_output"},
+                )
+            continued = not raw.endswith(b"\n")
+
+
+def _level_of(line: str) -> int:
+    """The level a core JSON log record states; a warning for anything else."""
+    try:
+        record = json.loads(line)
+    except ValueError:
+        return logging.WARNING
+    level = logging.getLevelName(record.get("level", "")) if isinstance(record, dict) else None
+    return level if isinstance(level, int) else logging.WARNING
 
 
 def _stop(process: subprocess.Popen[str]) -> tuple[str, str]:
