@@ -44,34 +44,6 @@ doesn't carry is a startup error naming it; the flag composes with `--label` (a 
 each keeps its own in-memory bucket for a shared key — so assets that share a quota
 key belong in the same engine.
 
-## Migrating from the processing-library API on main
-
-The continuous-ops engine is **not a drop-in replacement** for the processing library
-on `main`. Its public exports are `EngineLoop` and `Pack`; the old `HarnessEngine`
-facade and processing modules are removed. Library consumers build
-`traust_core.v1.context.Context` once and use its public services. Command-line
-consumers use the corresponding `traust` doors, installing `traust-engine` separately
-when they need the continuous-ops service.
-
-| Previous API, input or output | Replacement / migration action |
-|---|---|
-| `from traust_engine import HarnessEngine`; `HarnessEngine.load(config_home=...)` | `from traust_core.v1.context import Context`; `Context.from_file(Path("core.yaml"))`, then `context.services()`. For scheduling, use `traust-engine run\|shadow\|record\|diff\|claim --core core.yaml --pack assets.yaml`; `core.yaml` is separate from the old config-home `traust.yaml` and sets `home:` to the deployment home. |
-| `corpus`, finding identity/disposition, `ledger`, file-backed findings projections | Core's `findings`, `assessment`, `artifacts` and optional `ledger` services. Existing files/ledger layers are not imported automatically; legacy-data migration and cutover are separate work. |
-| `adapters`, `_util.safe_exec`, `toolchain` | Core's provider catalog and code-facts/validation services, configured through `Context`; use the corresponding `traust` scanner commands. Engine-internal adapter imports are no longer supported. |
-| `impact`, `osv`, `depsdev`, `applicability` | Core's `exposure` and `below_range` services and `traust impact` commands. The portfolio graph is replaced by recorded inventory/SBOMs, so unmeasured dependencies require SBOM ingestion. |
-| Impact `verified_versions` / `verified_by` inputs | No equivalent integration into impact analysis yet. Core records below-range review findings, but those verdicts do not currently extend impact range evaluation. Do not assume this use case was preserved. |
-| `portfolio` graph queries and `portfolio-graph.db` | Core's `portfolio`, `exposure`, `code_facts` and `insight` services. Graph-only queries such as `internal-coupling`, `crd-consumers`, `ships-module`, `imports-package` and `exports-of` are retired, not compatibility aliases. |
-| `sweep` and file-backed sweep state | Core's `detection_quality` service and `traust sweep` commands. State is core-owned; the first new rule-lane run establishes a new baseline. |
-| `reporting`, `compliance`, metrics journal, model registry | Core's `reporting`, `compliance`, `spend` and `insight` services; `Context.register_model_catalog` registers model pricing. Views/exports replace legacy journal/dashboard files, not their file formats. |
-| Bundled `data/secure-code-audit/` rule packs | The harness's `packs/security/detection/` owns the rule packs. Install the harness pack and configure it through core; the engine wheel no longer supplies it. |
-| Engine extras `graph`, `signing`, `postgres`, `ledger-migration`, `remote`, `s3`, `gcs` | These extras are removed. Select database/provider dependencies in the core deployment; installing an old engine extra no longer enables the feature. |
-| `$TRAUST_CONFIG_HOME` plus `locations.yaml` and per-feature configuration files | Pass a separate core file (for example, `core.yaml`) explicitly with `--core`; it uses `traust.yaml` format, sets `home:` to the deployment home, and contains inline `locations:` resolved beside that file. Use `traust config migrate <old-home>` for old configuration homes. Core ships the stock tool pins, safe-exec profiles and feeds registry, but a feed-backed pack must still pass its registry path with `--feeds`; the engine registers those feeds with core and pins the registry into the run manifest. `--pin` and `--models` are also available on the engine CLI. |
-
-Only core's public `context`, `models` and `errors` modules are consumer APIs; do not
-replace removed engine imports with core provider/repository internals. See
-[traust-core](https://github.com/traust-security/traust-core) for its service API and
-[traust](https://github.com/traust-security/traust) for CLI and pack configuration.
-
 Typed adapter `scan()` results are scanner observations validated against
 `adapter-result.schema.json`, not authored audit findings. Unreported CWEs,
 description and remediation stay empty; adapters do not supply validity
