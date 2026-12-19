@@ -483,6 +483,39 @@ def test_deferred_only_tick_is_not_unhealthy(
     assert [row for row in _rows(log_file) if row["operation"] == "engine.tick"] == []
 
 
+def test_stalled_only_tick_is_unhealthy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An aged deferred order on a lane with no freshness.fail is starvation, not
+    designed pacing: the tick logs at WARNING."""
+    monkeypatch.setattr(
+        EngineLoop,
+        "run_once",
+        lambda _: PassReport(
+            requeued=0,
+            tick=TickReport(),
+            admission=AdmissionReport(
+                deferred=2, stalled=2, deferred_by={"repo_state": {"pacing": 2}}
+            ),
+        ),
+    )
+    log_file = tmp_path / "stalled.log"
+    core_file = _core_file(tmp_path, log_file, level="WARNING")
+    assert (
+        cli.main(["run", "--once", "--core", str(core_file), "--pack", str(_pass_pack(tmp_path))])
+        == 0
+    )
+    ticks = [row for row in _rows(log_file) if row["operation"] == "engine.tick"]
+    assert len(ticks) == 1 and ticks[0]["level"] == "WARNING"
+    assert "stalled:2" in ticks[0]["status"]
+
+
+def test_deferred_summary_is_bounded() -> None:
+    deferred_by = {f"asset_{c}": {"pacing": 1} for c in "abcdefg"}
+    summary = cli._deferred_summary(deferred_by)
+    assert summary.endswith("|+2 more")
+    assert "asset_f" not in summary
+    assert "asset_a:1p/0q" in summary
+
+
 def test_overdue_tick_is_unhealthy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Starvation signals stay loud: a lane past its freshness SLO logs at WARNING."""
     monkeypatch.setattr(
