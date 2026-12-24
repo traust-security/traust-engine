@@ -6,7 +6,7 @@
 # built here is copied wholesale into the runtime, and native-extension .so
 # files are ABI-pinned per minor while the venv's script shebangs hardcode
 # the builder's interpreter path.
-FROM registry.access.redhat.com/hi/python:3.12.16-builder@sha256:45baef3742cc83c0e73e194a23724d303d14ffa4ffbfe760b22e872b110d2793 AS builder
+FROM registry.access.redhat.com/hi/python:3.12.16-builder@sha256:c63fea8785bd6345c2dbb764a978d9d5f8dd0f81b29d945e6fac01a990ba3dec AS builder
 
 ARG UV_VERSION=0.7
 
