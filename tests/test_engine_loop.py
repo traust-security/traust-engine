@@ -149,6 +149,64 @@ def test_a_second_tick_plans_nothing_already_open(tmp_path: Path) -> None:
     assert (again.admission.admitted, again.admission.deferred) == (0, 1)
 
 
+def test_aged_planned_order_on_a_paced_lane_without_a_freshness_slo_is_stalled(
+    tmp_path: Path,
+) -> None:
+    """A lane without `freshness.fail` never reaches `_overdue()`, so an order the pace
+    starves for days would vanish from warning-only logs. The admission pass counts a
+    deferred order older than ADMISSION_STALL_AFTER as `stalled` — verified with real
+    aged orders, not a constructed TickReport."""
+    from uuid import uuid4
+
+    from traust_core.v1.models.common import Page
+    from traust_core.v1.models.operations import RunOrder
+
+    from traust_engine.ops.admission import ADMISSION_STALL_AFTER, Admission
+
+    pack = _pack(tmp_path, repo_state={"admission": {"pacing": {"per_tick": 1}}})
+    aged = datetime(2026, 9, 1, tzinfo=UTC)
+    assert aged + ADMISSION_STALL_AFTER < T0
+
+    def _order(priority: int = 20) -> RunOrder:
+        return RunOrder(
+            asset="repo_state",
+            state=OrderState.PLANNED,
+            priority=priority,
+            requested_by="machine:test",
+            created_at=aged,
+            id=uuid4(),
+        )
+
+    orders = [_order(), _order(), _order()]
+
+    class _Ops:
+        def list(self, filter_, page):  # type: ignore[no-untyped-def]
+            assert filter_.states == (OrderState.PLANNED,)
+            return Page.of(orders, page.limit, lambda o: (o.created_at, o.id))  # type: ignore[arg-type]
+
+        def admit(self, order_id, verdict=None):  # type: ignore[no-untyped-def]
+            orders.remove(next(o for o in orders if o.id == order_id))
+
+        def withhold(self, order_id, reason, verdict=None):  # type: ignore[no-untyped-def]
+            pass
+
+        def request_approval(self, order_id):  # type: ignore[no-untyped-def]
+            pass
+
+    class _Spend:
+        def check_budget(self, lane, amount):  # type: ignore[no-untyped-def]
+            raise AssertionError("no budget consult expected for a lane with no estimate")
+
+    clock = Clock()
+    admission = Admission(pack, _Ops(), _Spend(), clock)  # type: ignore[arg-type]
+
+    report = admission.admit({})
+    assert report.deferred == 2
+    assert report.admitted == 1
+    assert report.stalled == 2
+    assert report.deferred_by == {"repo_state": {"pacing": 2}}
+
+
 def test_quota_refills_and_admits_the_deferred_order(tmp_path: Path) -> None:
     clock = Clock()
     services = _context(tmp_path, clock).services()
@@ -158,6 +216,43 @@ def test_quota_refills_and_admits_the_deferred_order(tmp_path: Path) -> None:
     clock.at += timedelta(minutes=30)
     assert loop.run_once().admission.admitted == 1
     assert _orders(services, OrderState.PLANNED) == []
+
+
+def test_deferrals_name_the_asset_and_the_gate(tmp_path: Path) -> None:
+    """The by-asset deferral breakdown: which asset starved, and on which gate —
+    pacing (its per-tick slice) or quota (a shared fetch bucket)."""
+    clock = Clock()
+    services = _context(tmp_path, clock).services()
+    _repositories(services, 3)
+    report = EngineLoop(services, clock, Pack.load(PACK)).run_once()
+
+    assert report.admission.deferred == 1
+    assert report.admission.deferred_by == {"repo_state": {"quota": 1}}
+
+    # exact per-asset attribution for several orders starved on one gate
+    fixture = yaml.safe_load(PACK.read_text())
+    fixture["assets"]["repo_state"]["admission"]["quota"]["per_hour"] = 1
+    path = tmp_path / "assets.yaml"
+    path.write_text(yaml.safe_dump(fixture))
+    tight = Pack.load(path)
+    services2 = _context(tmp_path / "second", clock).services()
+    _repositories(services2, 3)
+    again = EngineLoop(services2, clock, tight).run_once()
+    assert again.admission.deferred_by == {"repo_state": {"quota": 2}}
+
+
+def test_pacing_deferrals_are_attributed_to_pacing(tmp_path: Path) -> None:
+    fixture = yaml.safe_load(PACK.read_text())
+    fixture["assets"]["repo_state"]["admission"]["pacing"] = {"per_tick": 1}
+    path = tmp_path / "assets.yaml"
+    path.write_text(yaml.safe_dump(fixture))
+    pack = Pack.load(path)
+    clock = Clock()
+    services = _context(tmp_path, clock).services()
+    _repositories(services, 3)
+    report = EngineLoop(services, clock, pack).run_once()
+
+    assert report.admission.deferred_by.get("repo_state", {}).get("pacing", 0) >= 2
 
 
 def test_quota_is_per_forge_host(tmp_path: Path) -> None:

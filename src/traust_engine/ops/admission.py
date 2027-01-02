@@ -5,10 +5,11 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from uuid import UUID
 
+import pydantic
 from traust_core.v1.context import Clock, OpsService, SpendService
 from traust_core.v1.models.base import Model
 from traust_core.v1.models.common import every_item
@@ -25,12 +26,31 @@ from traust_core.v1.models.operations import (
 
 from traust_engine.ops.pack import AssetSpec, Pack, Quota
 
+# A planned order deferred by pacing or quota that has waited this long is
+# starving, whatever its lane's freshness posture: the paced routed lanes
+# (diff_scan_quarterly) omit freshness.fail by design, and a pack may omit it
+# anywhere else, so age is the one signal that cannot fall through the gap.
+# Deliberately engine-wide and explicit; per-lane admission SLOs belong in the
+# pack schema, not here.
+ADMISSION_STALL_AFTER = timedelta(days=14)
+
 
 class AdmissionReport(Model):
     admitted: int = 0
     awaiting_approval: int = 0
     withheld: int = 0
     deferred: int = 0
+    # Deferred planned orders older than ADMISSION_STALL_AFTER: design-starved
+    # work, not designed pacing. Lanes without `freshness.fail` never reach
+    # `_overdue()`, so without this count a persistently deferred paced lane
+    # (diff_scan_quarterly, or a pack that omits freshness.fail entirely) would
+    # vanish from warning-only logs.
+    stalled: int = 0
+    # Why the deferrals happened, per asset: {"asset": {"pacing": n, "quota": m}}. The
+    # tick's own status line only carries the fleet-wide count; this breakdown is what
+    # names the binding constraint per lane (pacing is the per-tick slice, quota the
+    # shared fetch bucket). Empty when nothing deferred.
+    deferred_by: dict[str, dict[str, int]] = pydantic.Field(default_factory=dict)
 
 
 @dataclass
@@ -79,6 +99,7 @@ class Admission:
         committed: dict[LaneName, Decimal] = {}
         paced: Counter[AssetName] = Counter()
         report = Counter[str]()
+        deferrals: Counter[tuple[str, str]] = Counter()
         for order in sorted(planned, key=lambda o: (o.priority, o.created_at)):
             asset = AssetName(order.asset)
             spec = self._pack.assets.get(asset)
@@ -98,10 +119,17 @@ class Admission:
                 self._ops.withhold(order.id, OrderReason.BUDGET_OVER, verdict)
                 report["withheld"] += 1
                 continue
-            if (pacing and paced[asset] >= pacing.per_tick) or (
-                quota and not self._token(quota, order, hosts, now)
-            ):
+            if pacing and paced[asset] >= pacing.per_tick:
                 report["deferred"] += 1
+                deferrals[(asset, "pacing")] += 1
+                if order.created_at is not None and now - order.created_at > ADMISSION_STALL_AFTER:
+                    report["stalled"] += 1
+                continue
+            if quota and not self._token(quota, order, hosts, now):
+                report["deferred"] += 1
+                deferrals[(asset, "quota")] += 1
+                if order.created_at is not None and now - order.created_at > ADMISSION_STALL_AFTER:
+                    report["stalled"] += 1
                 continue
             if spec.admission.approval:
                 self._ops.request_approval(order.id)
@@ -112,7 +140,10 @@ class Admission:
             paced[asset] += 1
             if verdict is not None and verdict.estimate_usd is not None:
                 committed[verdict.lane] = verdict.estimate_usd
-        return AdmissionReport(**report)
+        deferred_by: dict[str, dict[str, int]] = {}
+        for (asset_name, reason), count in deferrals.items():
+            deferred_by.setdefault(str(asset_name), {})[reason] = count
+        return AdmissionReport(**report, deferred_by=deferred_by)
 
     def _verdict(
         self,
